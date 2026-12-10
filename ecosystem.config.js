@@ -134,10 +134,15 @@ function buildApp(agentId, ports) {
   // already visible in list_services.
   env.OTEL_SERVICE_NAME = `githost-mcp-${agentId}`;
 
+  // forge-deploy builds each release into /opt/venvs/githost-mcp/releases/<sha>, runs the
+  // grant gate on it, then moves `current` (README "Deploy"). PM2 keeps this path without
+  // following the symlink, so `pm2 restart` picks up the new release. cwd is the venv root:
+  // `-m` puts cwd first on sys.path, and PM2's default is wherever `pm2 start` ran.
   return {
     name: `githost-mcp-${agentId}`,
-    script: "/opt/venvs/githost-mcp/bin/python3",
+    script: "/opt/venvs/githost-mcp/current/bin/python3",
     args: "-m githost_mcp.server",
+    cwd: "/opt/venvs/githost-mcp",
     interpreter: "none",
     env,
   };
