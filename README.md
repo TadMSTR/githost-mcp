@@ -1185,6 +1185,14 @@ pm2 start ecosystem.config.js
 pm2 save
 ```
 
+On forge, `forge-deploy githost-mcp` builds each release from the commit's `uv.lock`, with the
+`otel` extra, into `/opt/venvs/githost-mcp/releases/<sha>`. Before `current` moves it checks the
+installed version against `pyproject.toml` and runs `githost-grant-gate.sh` on the new release;
+a refusal removes the release and leaves the running one untouched. Then it restarts the seven
+processes. The ecosystem file runs `current/bin/python3` with the venv root as the working
+directory. PM2 keeps the path without following the symlink, so a restart picks up the new
+release; a change to `ecosystem.config.js` itself needs a delete and start.
+
 Each service comes up with `TRANSPORT=http`, `HTTP_HOST=127.0.0.1`, its own `HTTP_PORT`, and `GITHOST_MCP_AUTH_TOKEN` sourced from the shared env file. Point
 scoped-mcp's manifest at the corresponding `http://127.0.0.1:<port>/mcp/` URL with the token in
 an `Authorization: Bearer` header (requires `type: http` on the manifest block — a bare
