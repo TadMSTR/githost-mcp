@@ -494,6 +494,40 @@ def test_quoted_alternates_entry_is_refused(fns, root, outside):
     assert "alternates entry is quoted" in result.get("error", ""), result
 
 
+def _git_show_within(fns, path, ref, seconds=10):
+    """Run git_show on a thread so a hang fails the test instead of the run."""
+    import threading
+
+    box = {}
+    t = threading.Thread(target=lambda: box.update(r=fns["git_show"](path, ref=ref)), daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), "git_show hung on the alternates file"
+    return box["r"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "dev-zero-link", "oversized"])
+def test_hostile_alternates_file_is_refused_without_hanging_or_reading_it_all(
+    fns, root, remote, kind
+):
+    """The alternates file sits where the caller can write: a FIFO, a link to a device or
+    an oversized file is refused, never opened blocking or read whole."""
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    info = Path(repo.git_dir, "objects", "info")
+    info.mkdir(parents=True, exist_ok=True)
+    target = info / "alternates"
+    if kind == "fifo":
+        os.mkfifo(target)
+    elif kind == "dev-zero-link":
+        target.symlink_to("/dev/zero")
+    else:
+        target.write_text("# padding\n" * 10_000)
+
+    result = _git_show_within(fns, str(root / "borrower"), remote["clone"].head.commit.hexsha)
+
+    assert "alternates file" in result.get("error", ""), result
+
+
 def test_alternates_inside_the_roots_still_read(fns, root, remote):
     repo = git.Repo.init(root / "borrower", initial_branch="main")
     _alternates(repo, os.path.join(remote["clone"].git_dir, "objects"))

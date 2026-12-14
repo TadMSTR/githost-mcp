@@ -9,6 +9,7 @@ import errno
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -107,6 +108,36 @@ def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
 
 # git itself stops following alternates five levels down; a list this long is refused.
 MAX_ALTERNATES = 64
+# An alternates file is a few short paths; anything larger is refused unread.
+MAX_ALTERNATES_BYTES = 64 * 1024
+
+
+def _read_alternates(path: str) -> str | None:
+    """The alternates file at `path`, or None when there is none.
+
+    It sits in a directory the caller can write, so it is opened without following a
+    link and without blocking, checked to be a regular file on the open fd, and read
+    only up to MAX_ALTERNATES_BYTES: a FIFO, a device or a link to one is refused
+    rather than hanging or filling memory.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise PathNotAllowed(f"cannot open an alternates file: {type(e).__name__}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PathNotAllowed("an alternates file is not a regular file; refusing")
+        data = os.read(fd, MAX_ALTERNATES_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_ALTERNATES_BYTES:
+        raise PathNotAllowed(f"an alternates file is over {MAX_ALTERNATES_BYTES} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PathNotAllowed("an alternates file is not UTF-8") from None
 
 
 def _git_dirs(repo: git.Repo) -> dict[str, str]:
@@ -143,14 +174,10 @@ def _alternate_dirs(objects: str) -> list[str]:
     pending = [objects]
     while pending:
         current = pending.pop()
-        try:
-            with open(os.path.join(current, "info", "alternates"), encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except FileNotFoundError:
+        text = _read_alternates(os.path.join(current, "info", "alternates"))
+        if text is None:
             continue
-        except (OSError, UnicodeDecodeError) as e:
-            raise PathNotAllowed(f"cannot read an alternates file: {type(e).__name__}") from None
-        for line in lines:
+        for line in text.splitlines():
             if not line or line.startswith("#"):
                 continue
             if line.startswith('"'):
