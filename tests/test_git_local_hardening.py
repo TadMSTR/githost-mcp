@@ -971,7 +971,7 @@ def test_git_diff_does_not_wait_on_a_process_holding_stderr(fns, remote, monkeyp
 def test_git_diff_kills_a_git_that_does_not_exit_after_its_patch(fns, remote, monkeypatch):
     from githost_mcp.tools import git_local
 
-    monkeypatch.setattr(git_local, "EXIT_WAIT_S", 0.5, raising=False)
+    monkeypatch.setattr(git_local, "DIFF_TIMEOUT_S", 0.5)
     _fake_per_file_diff(monkeypatch, "printf 'patch'; exec 1>&-; sleep 30")
     path = remote["path"]
     with open(os.path.join(path, "file.txt"), "w") as f:
@@ -980,6 +980,50 @@ def test_git_diff_kills_a_git_that_does_not_exit_after_its_patch(fns, remote, mo
     result = _git_diff_within(fns, path, seconds=5)
 
     assert "error" in result, result
+
+
+def test_git_diff_kills_a_git_whose_patch_never_ends(fns, remote, monkeypatch):
+    """The deadline covers the read too, not only the exit after it (audit R3-01)."""
+    from githost_mcp.tools import git_local
+
+    monkeypatch.setattr(git_local, "DIFF_TIMEOUT_S", 0.5)
+    _fake_per_file_diff(monkeypatch, "printf 'patch'; sleep 30")
+    path = remote["path"]
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = _git_diff_within(fns, path, seconds=5)
+
+    assert "error" in result, result
+
+
+def test_git_diff_reads_past_a_full_stderr_pipe(fns, remote, monkeypatch):
+    """git that writes more than a pipe buffer to stderr before its patch still returns
+    the patch (audit R3-01)."""
+    _fake_per_file_diff(monkeypatch, "head -c 1000000 /dev/zero >&2; printf 'patch'")
+    path = remote["path"]
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = _git_diff_within(fns, path, seconds=5)
+
+    assert [p["diff"] for p in result["patches"]] == ["patch"], result
+
+
+def test_git_diff_returns_with_a_gitattributes_that_floods_stderr(fns, remote):
+    """Real git: each invalid `.gitattributes` line prints a warning before the patch, so
+    repository content alone fills the stderr pipe (audit R3-01)."""
+    path = remote["path"]
+    with open(os.path.join(path, ".gitattributes"), "w") as f:
+        f.writelines(f"!x{i} diff\n" for i in range(4000))
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = _git_diff_within(fns, path, seconds=20)
+
+    assert "error" not in result, result
+    [patch] = [p for p in result["patches"] if p["file"] == "file.txt"]
+    assert "+changed" in patch["diff"]
 
 
 def test_git_diff_caps_the_number_of_files_and_says_so(fns, remote, monkeypatch):
@@ -1047,6 +1091,33 @@ def test_git_diff_does_not_run_a_textconv_command(fns, remote, tmp_path):
         cw.set_value('diff "evil"', "textconv", f"touch {marker}; cat")
     with open(os.path.join(path, ".gitattributes"), "w") as f:
         f.write("*.txt diff=evil\n")
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = fns["git_diff"](path)
+
+    assert "error" not in result, result
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "section, option, attributes",
+    [("diff", "external", None), ('diff "evil"', "command", "*.txt diff=evil\n")],
+)
+def test_git_diff_does_not_run_an_external_diff_command(
+    fns, remote, tmp_path, section, option, attributes
+):
+    """`--no-ext-diff` is pinned: a config-named diff command never runs (audit R3-02)."""
+    path = remote["path"]
+    marker = tmp_path / "ext-diff-ran"
+    script = tmp_path / "ext-diff.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    script.chmod(0o755)
+    with remote["clone"].config_writer() as cw:
+        cw.set_value(section, option, str(script))
+    if attributes:
+        with open(os.path.join(path, ".gitattributes"), "w") as f:
+            f.write(attributes)
     with open(os.path.join(path, "file.txt"), "w") as f:
         f.write("changed\n")
 

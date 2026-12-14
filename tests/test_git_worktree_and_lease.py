@@ -205,6 +205,17 @@ def test_default_branch_rename_beats_a_stale_local_symref(env):
     assert remote_default_branch(env["clone"], "origin") == "feat"
 
 
+@pytest.mark.parametrize("sep", ["\x85", "\u2028", "\u2029", "\x1c"])
+def test_default_branch_name_with_a_unicode_line_break(env, sep):
+    """Only "\\n" ends an ls-remote line: a branch name holding a character
+    str.splitlines() breaks on is read whole, not lost to the local symref (audit R3-03)."""
+    clone = env["clone"]
+    name = f"rel{sep}ease"
+    listing = f"ref: refs/heads/{name}\tHEAD\nabc123\tHEAD"
+    with patch.object(type(clone.git), "ls_remote", return_value=listing):
+        assert remote_default_branch(clone, "origin") == name
+
+
 # --- git_worktree ----------------------------------------------------------------
 
 

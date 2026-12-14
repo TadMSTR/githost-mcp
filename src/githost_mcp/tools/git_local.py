@@ -8,10 +8,12 @@ import ctypes
 import errno
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -300,8 +302,8 @@ def _gitea_host(gitea_url: str) -> str:
 # Patch bytes git_diff reads from git across all files, and the files it lists.
 MAX_DIFF_CHARS = 200_000
 MAX_DIFF_FILES = 1_000
-# Seconds a per-file `git diff` gets to exit once its stdout has ended.
-EXIT_WAIT_S = 10
+# Seconds a per-file `git diff` gets, from start to exit, before it is killed.
+DIFF_TIMEOUT_S = 30
 
 # No external diff drivers or textconv filters: both run commands named in git config.
 _DIFF_ARGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "-M"]
@@ -322,28 +324,56 @@ def _bounded_patch(repo: git.Repo, args: list[str], limit: int) -> tuple[bytes, 
 
     git is stopped once the limit is read, so a large change costs at most the limit in
     memory, not the whole patch. When git ran to the end, a non-zero exit raises
-    GitCommandError: a failed read is an error, never an empty patch. stderr is never
-    read: git that hasn't exited within EXIT_WAIT_S of closing stdout (blocked on a full
-    stderr pipe, say) is killed, and that is an error too.
+    GitCommandError: a failed read is an error, never an empty patch. stderr is read
+    alongside stdout and thrown away, so git never blocks on a full stderr pipe (a
+    repository's invalid `.gitattributes` lines each print a warning, audit R3-01). Once
+    stdout has ended, the call waits for git to exit, not for stderr to close, which a
+    child git started may hold. git that hasn't exited within DIFF_TIMEOUT_S of starting
+    is killed, and that is an error too.
     """
     proc = repo.git.diff(*args, as_process=True)
-    cut = True
+    p = proc.proc
+    deadline = time.monotonic() + DIFF_TIMEOUT_S
+    out = bytearray()
+    cut = False
     status = None
+    sel = selectors.DefaultSelector()
     try:
-        raw = proc.proc.stdout.read(limit + 1)
-        cut = len(raw) > limit
-        if not cut:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                status = proc.proc.wait(timeout=EXIT_WAIT_S)
+        sel.register(p.stdout, selectors.EVENT_READ)
+        sel.register(p.stderr, selectors.EVENT_READ)
+        while not cut:
+            stdout_open = p.stdout in (k.fileobj for k in sel.get_map().values())
+            if not stdout_open:
+                status = p.poll()
+                if status is not None:
+                    break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if not sel.get_map():
+                # Both pipes ended but git hasn't exited yet.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    status = p.wait(timeout=left)
+                break
+            # A short wait once stdout has ended, so git's exit is noticed while a child
+            # it started still holds stderr open.
+            for key, _ in sel.select(left if stdout_open else min(left, 0.05)):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                elif key.fileobj is p.stdout:
+                    out += chunk
+                    cut = len(out) > limit
     finally:
+        sel.close()
         if status is None:
-            proc.proc.kill()
-            proc.proc.wait()
-        proc.proc.stdout.close()
-        proc.proc.stderr.close()
+            p.kill()
+            p.wait()
+        p.stdout.close()
+        p.stderr.close()
     if not cut and status != 0:
         raise git.GitCommandError(["git", "diff", *args], "killed" if status is None else status)
-    return raw[:limit], cut
+    return bytes(out[:limit]), cut
 
 
 def diff_patches(repo: git.Repo, diffs, mode: list[str]) -> tuple[list[dict], bool]:
@@ -884,7 +914,9 @@ def remote_default_branch(repo: git.Repo, remote: str) -> str | None:
         # Fail closed (audit F-04): falling back to the local symref here would trust the
         # stale value on exactly the call where the remote could not confirm it.
         return None
-    for line in listing.splitlines():
+    # "\n" only: a branch name may hold U+0085 or U+2028, which str.splitlines() breaks on
+    # (audit R3-03).
+    for line in listing.split("\n"):
         if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
             return line[len("ref: refs/heads/") : -len("\tHEAD")]
     local = repo.git.symbolic_ref(f"refs/remotes/{remote}/HEAD", with_exceptions=False).strip()

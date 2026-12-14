@@ -46,7 +46,8 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
   are listed. Each file's patch is read from git only while the cap has room, and git is
   stopped at the cap, so a large change costs no more than the cap. `truncated` says when
   a patch was cut or emptied, or a file was left out. A file whose patch git fails to
-  produce makes the call an error, never an empty patch.
+  produce, or doesn't finish within 30 seconds, makes the call an error, never an empty
+  patch.
 - **`git_push` reports `pushed_sha` only from a ref the push updated** (vikunja#1450). It
   read the tracking ref by name. A fetch refspec that doesn't map the branch leaves that ref
   stale, and the stale sha was reported. It now follows the remote's fetch refspecs,
@@ -58,6 +59,8 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
 
 - Tool-level tests for every write tool on a repo under a read-only root, for every write
   tool on a `.git` file pointing into a read-only root, and for the guards above.
+- `git_diff` is tested against real git with a configured external diff command and diff
+  driver command, neither of which may run.
 
 ## [0.21.2] — 2026-11-15
 
