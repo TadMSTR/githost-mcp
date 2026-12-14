@@ -106,7 +106,12 @@ def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
 
 
 def check_repo_dirs(repo: git.Repo, *, write: bool) -> None:
-    """Refuse a repo whose git dir, common dir or work tree is outside the caller's roots."""
+    """Refuse a repo whose git dir, common dir or work tree is outside the caller's roots.
+
+    Assumes no concurrent writer: git re-reads the `.git` file and `core.worktree` on every
+    later call, so a process that can write the checkout (the same uid, today) can repoint
+    them between this check and the operation. It stops a redirect planted beforehand.
+    """
     validate = validate_write_path if write else validate_read_path
     dirs = {"git dir": repo.git_dir, "common dir": repo.common_dir}
     if repo.working_tree_dir is not None:
