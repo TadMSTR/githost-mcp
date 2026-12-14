@@ -622,8 +622,11 @@ The check also covers the directories git will use. After opening a repo, its gi
 common dir, object dir and work tree (when it has one) must each resolve inside the same
 root list, both as GitPython reports them and as `git rev-parse` resolves them, so a `.git`
 file or `core.worktree` (in the config or `config.worktree`) can't send git outside it.
-Every object store in `objects/info/alternates`, followed recursively, must be inside the
-list too; a C-quoted alternates entry is refused. A linked worktree is opened when
+The object dir is checked before anything under it is read. Every object store in
+`objects/info/alternates`, followed recursively, must be inside the list too. The file is
+split on newlines only, as git reads it; an entry that is C-quoted or holds another control
+or line-break character is refused, and so is a link at `objects/info` or
+`info/alternates`. A linked worktree is opened when
 its main checkout is inside the list, and not otherwise.
 
 A policy value for `read_roots`, `write_roots`, `write_globs` or `write_globs_deny` that is

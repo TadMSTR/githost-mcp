@@ -575,6 +575,129 @@ def test_alternates_inside_the_roots_still_read(fns, root, remote):
     assert "error" not in result, result
 
 
+# Every character str.splitlines() breaks a line on, besides \n and \r\n.
+_SPLITLINES_ONLY = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+
+
+@pytest.mark.parametrize("sep", _SPLITLINES_ONLY, ids=lambda s: f"U+{ord(s):04X}")
+def test_alternates_entry_with_a_separator_git_does_not_split_on_is_refused(
+    fns, root, outside, sep
+):
+    """git splits alternates on \\n only. Split anywhere else, the entry below reads as two
+    harmless in-root fragments while git opens the whole name: an in-root link to the
+    outside store."""
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    link = root / f"s{sep}t"
+    link.symlink_to(os.path.join(outside.git_dir, "objects"))
+    _alternates(repo, str(link))
+
+    result = fns["git_show"](str(root / "borrower"), ref=outside.head.commit.hexsha)
+
+    assert "control or line-break character" in result.get("error", ""), result
+    assert "private.txt" not in json.dumps(result)
+
+
+def test_alternates_file_linked_to_a_regular_file_is_refused(fns, root, remote):
+    """Only O_NOFOLLOW refuses this one: the target is a regular file listing an in-root
+    store, which would otherwise read cleanly."""
+    elsewhere = root / "elsewhere"
+    elsewhere.write_text(os.path.join(remote["clone"].git_dir, "objects") + "\n")
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    info = Path(repo.git_dir, "objects", "info")
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").symlink_to(elsewhere)
+
+    result = fns["git_show"](str(root / "borrower"), ref=remote["clone"].head.commit.hexsha)
+
+    assert "cannot open an alternates file: OSError" in result.get("error", ""), result
+
+
+def test_objects_info_linked_outside_is_refused_without_reading_through_it(
+    fns, root, remote, tmp_path
+):
+    """`objects/info` is opened beneath the store without following a link, so a link
+    there is refused rather than read through (audit R2-04)."""
+    far = tmp_path / "far-info"
+    far.mkdir()
+    (far / "alternates").write_text(os.path.join(remote["clone"].git_dir, "objects") + "\n")
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    info = Path(repo.git_dir, "objects", "info")
+    if info.exists():
+        info.rmdir()
+    info.symlink_to(far)
+
+    result = fns["git_show"](str(root / "borrower"), ref=remote["clone"].head.commit.hexsha)
+
+    assert "cannot open an alternates file" in result.get("error", ""), result
+
+
+def test_object_dir_linked_outside_is_refused_before_anything_under_it_is_read(fns, root, tmp_path):
+    """The first store is checked before the walk opens it (audit R2-04). A FIFO under the
+    outside store would report "not a regular file" if it were opened."""
+    far = tmp_path / "far-objects"
+    (far / "info").mkdir(parents=True)
+    os.mkfifo(far / "info" / "alternates")
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    objects = Path(repo.git_dir, "objects")
+    import shutil
+
+    shutil.rmtree(objects)
+    objects.symlink_to(far)
+
+    result = fns["git_log"](str(root / "borrower"))
+
+    assert "object dir is outside the allowed read roots" in result.get("error", ""), result
+
+
+def test_more_alternate_stores_than_the_cap_are_refused(fns, root):
+    from githost_mcp.tools.git_local import MAX_ALTERNATES
+
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, *(f"store-{i}" for i in range(MAX_ALTERNATES + 1)))
+
+    result = fns["git_log"](str(root / "borrower"))
+
+    assert f"more than {MAX_ALTERNATES} alternate object stores" in result.get("error", "")
+
+
+def test_alternates_file_that_is_not_utf8_is_refused(fns, root):
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    info = Path(repo.git_dir, "objects", "info")
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_bytes(b"\xff\xfe\n")
+
+    result = fns["git_log"](str(root / "borrower"))
+
+    assert "an alternates file is not UTF-8" in result.get("error", ""), result
+
+
+def test_repo_is_refused_when_git_cannot_report_its_directories(fns, remote, monkeypatch):
+    from githost_mcp.tools import git_local
+
+    def failing(repo):
+        raise git.GitCommandError(["git", "rev-parse"], 128)
+
+    monkeypatch.setattr(git_local, "_git_dirs", failing)
+
+    result = fns["git_status"](remote["path"])
+
+    assert "git could not report its directories" in result.get("error", ""), result
+
+
+def test_alternates_of_gits_own_object_dir_are_walked_when_it_differs(
+    fns, root, remote, outside, monkeypatch
+):
+    """git's object dir (GIT_OBJECT_DIRECTORY here) is not GitPython's; its alternates are
+    walked as well."""
+    other = git.Repo.init(root / "other", initial_branch="main", bare=True)
+    _alternates(other, os.path.join(outside.git_dir, "objects"))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", os.path.join(other.git_dir, "objects"))
+
+    result = fns["git_log"](remote["path"])
+
+    assert "alternate object store is outside the allowed read roots" in result.get("error", "")
+
+
 def test_common_dir_outside_the_roots_is_refused(fns, root, outside, tmp_path):
     """A linked worktree's git dir inside the roots, its commondir outside (audit F-05)."""
     outside.git.worktree("add", "-b", "wt", str(tmp_path / "wt-out"))
@@ -844,6 +967,23 @@ def test_git_diff_reads_no_patch_once_the_budget_is_spent(fns, remote, monkeypat
     assert reads == [30]
     assert [len(p["diff"]) for p in result["patches"]] == [30, 0, 0]
     assert result["truncated"] is True
+
+
+def test_git_diff_reports_a_failed_per_file_read_as_an_error(fns, remote, tmp_path, monkeypatch):
+    """A per-file `git diff` that fails is an error, never an empty patch (audit R2-02).
+    An unknown option makes git fail the same way whoever runs the suite."""
+    from githost_mcp.tools import git_local
+
+    monkeypatch.setattr(git_local, "_DIFF_ARGS", [*git_local._DIFF_ARGS, "--no-such-option"])
+    path = remote["path"]
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = fns["git_diff"](path)
+
+    assert "error" in result, result
+    [entry] = _audit(tmp_path, "git_diff")
+    assert entry["result"] == "error:GitCommandError"
 
 
 def test_git_diff_does_not_run_a_textconv_command(fns, remote, tmp_path):

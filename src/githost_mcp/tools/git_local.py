@@ -110,22 +110,43 @@ def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
 MAX_ALTERNATES = 64
 # An alternates file is a few short paths; anything larger is refused unread.
 MAX_ALTERNATES_BYTES = 64 * 1024
+# C0 controls, DEL, C1 controls and the Unicode line/paragraph separators: str.splitlines()
+# breaks on several of these and git doesn't, so an entry holding one is refused.
+_ALTERNATES_BAD_CHAR = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
-def _read_alternates(path: str) -> str | None:
-    """The alternates file at `path`, or None when there is none.
+def _read_alternates(store: str) -> str | None:
+    """The `info/alternates` file of object store `store`, or None when there is none.
 
-    It sits in a directory the caller can write, so it is opened without following a
-    link and without blocking, checked to be a regular file on the open fd, and read
-    only up to MAX_ALTERNATES_BYTES: a FIFO, a device or a link to one is refused
-    rather than hanging or filling memory.
+    It sits in a directory the caller can write, so `info` and the file are opened
+    beneath the store's real path without following a link and without blocking, the
+    file is checked to be a regular file on the open fd, and read only up to
+    MAX_ALTERNATES_BYTES: a link, a FIFO or a device is refused rather than read
+    through, hung on or read into memory.
     """
+    nofollow = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        store_fd = os.open(os.path.realpath(store), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise PathNotAllowed(f"cannot open an object store: {type(e).__name__}") from None
+    try:
+        info_fd = os.open("info", nofollow | os.O_DIRECTORY, dir_fd=store_fd)
     except FileNotFoundError:
         return None
     except OSError as e:
         raise PathNotAllowed(f"cannot open an alternates file: {type(e).__name__}") from None
+    finally:
+        os.close(store_fd)
+    try:
+        fd = os.open("alternates", nofollow | os.O_NONBLOCK, dir_fd=info_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise PathNotAllowed(f"cannot open an alternates file: {type(e).__name__}") from None
+    finally:
+        os.close(info_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise PathNotAllowed("an alternates file is not a regular file; refusing")
@@ -154,7 +175,7 @@ def _git_dirs(repo: git.Repo) -> dict[str, str]:
         "--git-path",
         "objects",
         "--is-bare-repository",
-    ).splitlines()
+    ).split("\n")
     dirs = {"git dir": git_dir, "common dir": common_dir, "object dir": objects}
     if bare != "true":
         # Fails when git has no work tree to use, and then no later command touches one.
@@ -167,24 +188,32 @@ def _check_alternates(objects: str, check_one) -> None:
     """Pass every object store git borrows from through `objects/info/alternates`,
     recursively, to `check_one`, which raises to refuse it.
 
-    Each store is checked before its own alternates file is opened, so the walk never
-    reads under a directory outside the roots. Relative entries are relative to the
-    object dir that lists them. A C-quoted entry (git's form for a path with a newline
-    or a leading quote) is refused, not unquoted.
+    The caller checks `objects` itself first; each later store is checked before its own
+    alternates file is opened, and `info/alternates` is opened beneath a store's real
+    path without following a link, so the walk never reads under a directory outside
+    the roots. Lines are split on `\\n` only, as git splits them, and an entry holding
+    any other control or line-break character is refused. A C-quoted entry (git's form
+    for a path with a newline or a leading quote) is refused, not unquoted. Relative
+    entries are relative to the object dir that lists them, and resolved by the OS as git
+    leaves them (git 2.47 doesn't collapse `..` by text first).
     """
     found: list[str] = []
     seen = {os.path.realpath(objects)}
     pending = [objects]
     while pending:
         current = pending.pop()
-        text = _read_alternates(os.path.join(current, "info", "alternates"))
+        text = _read_alternates(current)
         if text is None:
             continue
-        for line in text.splitlines():
+        for line in text.split("\n"):
             if not line or line.startswith("#"):
                 continue
             if line.startswith('"'):
                 raise PathNotAllowed("an alternates entry is quoted; refusing")
+            if _ALTERNATES_BAD_CHAR.search(line):
+                raise PathNotAllowed(
+                    "an alternates entry holds a control or line-break character; refusing"
+                )
             path = os.path.realpath(os.path.join(current, line))
             if path in seen:
                 continue
@@ -199,9 +228,10 @@ def _check_alternates(objects: str, check_one) -> None:
 def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
     """Refuse a repo when a directory git uses is outside the caller's roots.
 
-    Checks the git dir, common dir and work tree as GitPython reports them, the same
-    three plus the object dir as git itself resolves them, and every alternate object
-    store. The refusal names `repo_path` and the directory's label, never the outside path.
+    Checks the git dir, common dir, work tree and object dir as GitPython reports them
+    (the object dir before anything under it is read), the same four as git itself
+    resolves them, and every alternate object store. The refusal names `repo_path` and
+    the directory's label, never the outside path.
 
     Assumes no concurrent writer: git re-reads the `.git` file, `core.worktree` and the
     alternates on every later call, so a process that can write the checkout (the same
@@ -232,6 +262,7 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
     # The alternates too, before any git runs: git can read them while it sets up, and a
     # planted FIFO or device there would hang or exhaust it before this check refused.
     objects = os.path.join(repo.common_dir, "objects")
+    check([("object dir", objects)])
     _check_alternates(objects, check_alternate)
     try:
         resolved = _git_dirs(repo)
@@ -287,17 +318,27 @@ def _bounded_patch(repo: git.Repo, args: list[str], limit: int) -> tuple[bytes, 
     """At most `limit` bytes of `git diff <args>`, and whether git had more.
 
     git is stopped once the limit is read, so a large change costs at most the limit in
-    memory, not the whole patch.
+    memory, not the whole patch. When git ran to the end, a non-zero exit raises
+    GitCommandError: a failed read is an error, never an empty patch.
     """
     proc = repo.git.diff(*args, as_process=True)
+    cut = True
     try:
         raw = proc.proc.stdout.read(limit + 1)
+        cut = len(raw) > limit
     finally:
-        proc.proc.kill()
-        proc.proc.wait()
+        if cut:
+            proc.proc.kill()
+        else:
+            # Drained and discarded, so git can't block on a full stderr pipe before exiting.
+            while proc.proc.stderr.read(65536):
+                pass
+        status = proc.proc.wait()
         proc.proc.stdout.close()
         proc.proc.stderr.close()
-    return raw[:limit], len(raw) > limit
+    if not cut and status != 0:
+        raise git.GitCommandError(["git", "diff", *args], status)
+    return raw[:limit], cut
 
 
 def diff_patches(repo: git.Repo, diffs, mode: list[str]) -> tuple[list[dict], bool]:

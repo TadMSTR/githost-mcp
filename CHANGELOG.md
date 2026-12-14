@@ -20,7 +20,10 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
   git dir, common dir, object dir or work tree resolves outside the roots the tool checks:
   read roots for read tools, write roots for write tools. Each is checked both as GitPython
   reports it and as git itself resolves it. Every object store listed in
-  `objects/info/alternates` (followed recursively) is checked the same way. A `.git` file,
+  `objects/info/alternates` (followed recursively) is checked the same way, the object dir
+  before anything under it is read. The file is split on newlines only, as git reads it;
+  an entry that is C-quoted or holds another control or line-break character is refused,
+  and so is a link at `objects/info` or `info/alternates`. A `.git` file,
   `core.worktree` (in the repo's config or `config.worktree`) or an alternates entry could
   previously point git elsewhere. A linked worktree whose main checkout is under a write
   root is unaffected. **A worktree whose main checkout sits under a read-only root can no
@@ -42,7 +45,8 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
   Patch text is capped at 200,000 bytes across all files, and the first 1,000 changed files
   are listed. Each file's patch is read from git only while the cap has room, and git is
   stopped at the cap, so a large change costs no more than the cap. `truncated` says when
-  a patch was cut or emptied, or a file was left out.
+  a patch was cut or emptied, or a file was left out. A file whose patch git fails to
+  produce makes the call an error, never an empty patch.
 - **`git_push` reports `pushed_sha` only from a ref the push updated** (vikunja#1450). It
   read the tracking ref by name. A fetch refspec that doesn't map the branch leaves that ref
   stale, and the stale sha was reported. It now follows the remote's fetch refspecs,
