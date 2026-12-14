@@ -256,24 +256,36 @@ def _load_policy(
         # are listed with write_roots: [] and still get read).
         if data.get("default_read") == "all":
             read_roots = list(root_paths)
-        write_roots = _as_str_list(agent_entry.get("write_roots"))
-        write_globs = _as_str_list(agent_entry.get("write_globs"))
-        write_globs_deny = _as_str_list(agent_entry.get("write_globs_deny"))
+        write_roots = _as_str_list(agent_entry, agent_id, "write_roots", policy_path)
+        write_globs = _as_str_list(agent_entry, agent_id, "write_globs", policy_path)
+        write_globs_deny = _as_str_list(agent_entry, agent_id, "write_globs_deny", policy_path)
     elif explicit_entry is not None:
         # Narrow, itemized grant for an agent outside the platform default —
         # does not inherit default_read, must name its own roots.
-        read_roots = _as_str_list(explicit_entry.get("read_roots"))
-        write_roots = _as_str_list(explicit_entry.get("write_roots"))
-        write_globs = _as_str_list(explicit_entry.get("write_globs"))
-        write_globs_deny = _as_str_list(explicit_entry.get("write_globs_deny"))
+        read_roots = _as_str_list(explicit_entry, agent_id, "read_roots", policy_path)
+        write_roots = _as_str_list(explicit_entry, agent_id, "write_roots", policy_path)
+        write_globs = _as_str_list(explicit_entry, agent_id, "write_globs", policy_path)
+        write_globs_deny = _as_str_list(explicit_entry, agent_id, "write_globs_deny", policy_path)
 
     return read_roots, write_roots, write_globs, write_globs_deny
 
 
-def _as_str_list(raw: object) -> list[str]:
-    if not isinstance(raw, list):
+def _as_str_list(entry: dict, agent_id: str, key: str, policy_path: str) -> list[str]:
+    """`entry[key]` as a list of strings; a missing (or null) key is [].
+
+    Any other shape refuses to load. Read as [], a scalar `write_globs: docs/**` would
+    mean "no glob restriction" and widen the grant to every write root (fail open); a
+    scalar root list would silently grant nothing, which is a typo worth hearing about.
+    """
+    raw = entry.get(key)
+    if raw is None:
         return []
-    return [os.path.expanduser(str(v)) for v in raw]
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        raise ValueError(
+            f"workspace policy {policy_path}: {key} for agent '{agent_id}' must be a list of "
+            f"strings, got {type(raw).__name__}; refusing to load the grant"
+        )
+    return [os.path.expanduser(v) for v in raw]
 
 
 def _resolve_allowed_roots(

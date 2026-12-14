@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import contextlib
 import ctypes
 import errno
@@ -43,6 +44,7 @@ from ..errors import (
     MissingArgument,
     NoSuchRemote,
     NotOwned,
+    PathNotAllowed,
     ProtectedBranch,
     RepoNotFound,
 )
@@ -78,16 +80,45 @@ from ..security import (
 log = structlog.get_logger(__name__)
 
 
-def _open_repo(repo_path: str) -> git.Repo:
+def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
+    """Open the repo at the canonical `repo_path` validation returned.
+
+    `write` names the root set the caller validated `repo_path` against. The directories
+    git will actually use are checked against the same set: a `.git` gitfile
+    (`gitdir: <anywhere>`), or `core.worktree` on a bare-shaped directory, moves them away
+    from `repo_path`, and the path check alone never sees that.
+    """
     # expand_vars=False: GitPython runs os.path.expandvars() on the path by default, so
     # `<root>/$VAR` would pass validation as a literal path and then open wherever $VAR
     # points. Callers pass the canonical path validation returned; open exactly that.
     try:
-        return git.Repo(repo_path, search_parent_directories=False, expand_vars=False)
+        repo = git.Repo(repo_path, search_parent_directories=False, expand_vars=False)
     except git.InvalidGitRepositoryError:
         raise RepoNotFound(f"Not a git repository: {repo_path}") from None
     except git.NoSuchPathError:
         raise RepoNotFound(f"Path does not exist: {repo_path}") from None
+    try:
+        check_repo_dirs(repo, write=write)
+    except BaseException:
+        repo.close()
+        raise
+    return repo
+
+
+def check_repo_dirs(repo: git.Repo, *, write: bool) -> None:
+    """Refuse a repo whose git dir, common dir or work tree is outside the caller's roots."""
+    validate = validate_write_path if write else validate_read_path
+    dirs = {"git dir": repo.git_dir, "common dir": repo.common_dir}
+    if repo.working_tree_dir is not None:
+        dirs["work tree"] = repo.working_tree_dir
+    for label, path in dirs.items():
+        try:
+            validate(str(path))
+        except PathNotAllowed:
+            raise PathNotAllowed(
+                f"Refusing {repo.working_tree_dir or repo.git_dir}: its {label} is outside "
+                f"the allowed {'write' if write else 'read'} roots"
+            ) from None
 
 
 def _staged_paths(repo: git.Repo) -> list[str]:
@@ -109,6 +140,40 @@ def _gitea_host(gitea_url: str) -> str:
     if not gitea_url:
         return ""
     return urlsplit(gitea_url).hostname or ""
+
+
+# Patch text git_diff returns across all files. Every changed file is still listed past it.
+MAX_DIFF_CHARS = 200_000
+
+
+def _change_type(d) -> str:
+    if d.new_file:
+        return "A"
+    if d.deleted_file:
+        return "D"
+    if d.renamed_file:
+        return "R"
+    return "M"
+
+
+def diff_patches(diffs) -> tuple[list[dict], bool]:
+    """One entry per changed file, with at most MAX_DIFF_CHARS of patch text in total.
+
+    Returns `(patches, truncated)`. A patch cut at the cap, and every one after it, has
+    its text shortened or emptied; `truncated` says so.
+    """
+    patches: list[dict] = []
+    budget = MAX_DIFF_CHARS
+    truncated = False
+    for d in diffs:
+        raw = d.diff
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw or ""
+        if len(text) > budget:
+            text = text[:budget]
+            truncated = True
+        budget -= len(text)
+        patches.append({"file": d.b_path or d.a_path, "change_type": _change_type(d), "diff": text})
+    return patches, truncated
 
 
 _ABBREV_SHA_RE = re.compile(r"[0-9a-f]{4,40}")
@@ -229,22 +294,62 @@ def rename_noreplace(src: str, dst: str) -> None:
     os.rename(src, dst)
 
 
-# SECURITY[deferred]: a fetch refspec that excludes the branch can leave a stale tracking
-# ref, which is then reported. Ticket vikunja#1450. Target: open.
-# Audit: 2026-11-08/githost-scoped-2026-11-p4-githost-correctness (CR-17).
-def sent_sha(repo: git.Repo, remote: str, branch: str, captured: str) -> str:
+def _refspec_capture(pattern: str, ref: str) -> str | None:
+    """What one refspec side's `*` matches in `ref` ("" for an exact match), or None."""
+    if "*" not in pattern:
+        return "" if pattern == ref else None
+    prefix, _, suffix = pattern.partition("*")
+    if len(ref) < len(prefix) + len(suffix):
+        return None
+    if not (ref.startswith(prefix) and ref.endswith(suffix)):
+        return None
+    return ref[len(prefix) : len(ref) - len(suffix)]
+
+
+def tracking_ref(repo: git.Repo, remote: str, branch: str) -> str | None:
+    """The ref the remote's fetch refspecs map `refs/heads/<branch>` to, or None.
+
+    git push updates a remote-tracking ref only through this mapping. A refspec that
+    excludes the branch (or a negative `^` refspec matching it) leaves whatever ref a
+    plain name lookup would find stale (vikunja#1450 CR-17).
+    """
+    ref = f"refs/heads/{branch}"
+    try:
+        specs = repo.config_reader().get_values(f'remote "{remote}"', "fetch")
+    # GitPython raises KeyError for a missing section or option here.
+    except (KeyError, configparser.NoSectionError, configparser.NoOptionError):
+        return None
+    mapped = None
+    for spec in map(str, specs):
+        if spec.startswith("^"):
+            if _refspec_capture(spec[1:], ref) is not None:
+                return None
+            continue
+        src, sep, dst = spec.lstrip("+").partition(":")
+        capture = _refspec_capture(src, ref) if sep and dst else None
+        if mapped is None and capture is not None:
+            mapped = dst.replace("*", capture, 1)
+    return mapped
+
+
+def sent_sha(repo: git.Repo, remote: str, branch: str, captured: str) -> str | None:
     """The sha a successful push actually sent: the remote-tracking ref git just updated.
 
     `captured` is read before the push, but git resolves `refs/heads/<branch>` itself when
     it runs, so a concurrent commit in that window was pushed while the captured sha was
-    reported (CodeRabbit CR-11, p4; probed). git updates `<remote>/<branch>` to the value it
-    pushed, so that is the answer; `captured` is the fallback when there is no tracking ref
-    (a remote with no fetch refspec).
+    reported (CodeRabbit CR-11, p4; probed). git updates the tracking ref its fetch
+    refspec maps the branch to, to the value it pushed, so that is the answer. With no
+    such mapping the tracking ref was not updated and nothing local records what was
+    sent: None, which the effect record names as incomplete.
     """
+    dst = tracking_ref(repo, remote, branch)
+    if dst is None:
+        log.warning("push_sent_sha_unknown", remote=remote, branch=branch)
+        return None
     try:
-        sha = repo.remotes[remote].refs[branch].commit.hexsha
+        sha = git.Reference(repo, dst).commit.hexsha
     except Exception:
-        return captured
+        return None
     if sha != captured:
         log.warning("push_sent_a_moved_ref", remote=remote, branch=branch)
     return sha
@@ -589,9 +694,9 @@ def remote_default_branch(repo: git.Repo, remote: str) -> str | None:
 
 
 def protected_branch_reason(branch: str, default_branch: str | None) -> str | None:
-    """Why a force push to `branch` is refused, or None when it is allowed."""
+    """Why a force push to, or remote delete of, `branch` is refused; None when allowed."""
     if branch in ALWAYS_PROTECTED_BRANCHES:
-        return f"'{branch}' is always protected from force pushes"
+        return f"'{branch}' is always protected from force pushes and remote deletes"
     if default_branch is not None and branch == default_branch:
         return f"'{branch}' is the remote's default branch"
     return None
@@ -608,7 +713,7 @@ def register(mcp) -> None:
         ac = AuditCtx("git_status", "local", repo_path, {"repo_path": repo_path})
         try:
             repo_path = validate_read_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=False)
             staged = (
                 [item.a_path for item in repo.index.diff("HEAD")] if repo.head.is_valid() else []
             )
@@ -647,30 +752,28 @@ def register(mcp) -> None:
         )
         try:
             repo_path = validate_read_path(repo_path)
-            repo = _open_repo(repo_path)
-            kwargs = {}
+            repo = _open_repo(repo_path, write=False)
+            kwargs: dict = {"create_patch": True}
             if file_path:
                 kwargs["paths"] = [file_path]
-            if staged:
-                diffs = repo.index.diff("HEAD", **kwargs) if repo.head.is_valid() else []
-            else:
+            if not staged:
                 diffs = repo.index.diff(None, **kwargs)
-
-            patches = []
-            for d in diffs:
-                try:
-                    patches.append(
-                        {
-                            "file": d.a_path,
-                            "change_type": d.change_type,
-                            "diff": d.diff.decode("utf-8", errors="replace") if d.diff else "",
-                        }
-                    )
-                except Exception:
-                    patches.append({"file": d.a_path, "change_type": d.change_type, "diff": ""})
+            elif repo.head.is_valid():
+                # HEAD -> index, not index.diff("HEAD"): GitPython runs that one reversed,
+                # so a staged new file read as deleted and every patch came out inverted.
+                diffs = repo.head.commit.diff(git.INDEX, **kwargs)
+            else:
+                # Unborn branch: everything staged is new, as in _staged_paths.
+                diffs = repo.index.diff(git.NULL_TREE, **kwargs)
+            patches, truncated = diff_patches(diffs)
 
             ac.finish("ok")
-            return {"repo": repo_path, "staged": staged, "patches": patches}
+            return {
+                "repo": repo_path,
+                "staged": staged,
+                "patches": patches,
+                "truncated": truncated,
+            }
         except Exception as e:
             ac.finish(f"error:{type(e).__name__}", e)
             return {"error": scrub(str(e))}
@@ -688,8 +791,9 @@ def register(mcp) -> None:
         try:
             repo_path = validate_read_path(repo_path)
             limit = min(limit, 200)
-            repo = _open_repo(repo_path)
-            ref = branch or repo.active_branch.name
+            repo = _open_repo(repo_path, write=False)
+            # rev-list takes the ref before its `--`, so an option-shaped one is an option.
+            ref = validate_ref_arg("branch", branch) if branch else repo.active_branch.name
             commits = []
             for c in repo.iter_commits(ref, max_count=limit):
                 commits.append(
@@ -717,7 +821,7 @@ def register(mcp) -> None:
         ac = AuditCtx("git_show", "local", repo_path, {"repo_path": repo_path, "ref": ref})
         try:
             repo_path = validate_read_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=False)
             commit = repo.commit(ref)
             # Build the whole result before finish("ok"): commit.stats runs git and can
             # raise, and a second finish() from the except path would be ignored.
@@ -782,7 +886,7 @@ def register(mcp) -> None:
                 repo_path = validate_read_path(repo_path)
             else:
                 repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=action != "list")
             if action == "list":
                 branches = [b.name for b in repo.branches]
                 ac.finish("ok")
@@ -851,6 +955,8 @@ def register(mcp) -> None:
         delete it did not perform. The result then carries neither `deleted` nor
         `error`: nothing was destroyed and nothing went wrong.
 
+        Refused without any push: `main`, `master`, and the remote's default branch.
+
         Args:
             repo_path: Absolute path to the local git repository.
             branch_name: Branch to delete on the remote. Not the local branch —
@@ -863,7 +969,11 @@ def register(mcp) -> None:
             repo_path = validate_write_path(repo_path)
             validate_remote_name(remote)
             validate_branch_name(branch_name)
-            repo = _open_repo(repo_path)
+            # The same refusal git_push_force_with_lease makes: by name before anything
+            # touches the network, then against what the remote says its default is.
+            if reason := protected_branch_reason(branch_name, None):
+                raise ProtectedBranch(reason)
+            repo = _open_repo(repo_path, write=True)
             if remote not in [r.name for r in repo.remotes]:
                 raise NoSuchRemote(f"No such remote '{remote}' in {repo_path}")
 
@@ -885,6 +995,17 @@ def register(mcp) -> None:
                     ),
                 }
             deleted_sha = listing.split()[0]
+
+            # Before the push, after the existence check: an absent branch is reported
+            # as absent whatever its name.
+            default = remote_default_branch(repo, remote)
+            if default is None:
+                raise ProtectedBranch(
+                    f"could not determine {remote}'s default branch, so cannot rule out "
+                    f"that '{branch_name}' is it; refusing"
+                )
+            if reason := protected_branch_reason(branch_name, default):
+                raise ProtectedBranch(reason)
 
             try:
                 with ac.child("git.push", **{"githost.remote": remote}):
@@ -952,6 +1073,9 @@ def register(mcp) -> None:
                 "remote": remote,
                 "flags": outcome.flags,
             }
+        except ProtectedBranch as e:
+            ac.finish("denied:protected_branch", e)
+            return {"error": scrub(str(e))}
         except Exception as e:
             ac.finish(f"error:{type(e).__name__}", e)
             return {"error": scrub(str(e))}
@@ -967,10 +1091,14 @@ def register(mcp) -> None:
         ac = AuditCtx("git_checkout", "local", repo_path, {"repo_path": repo_path, "ref": ref})
         try:
             repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            validate_ref_arg("ref", ref)
+            repo = _open_repo(repo_path, write=True)
             old_head = _head_sha(repo)
             with ac.child("git.checkout"):
-                repo.git.checkout(ref)
+                # `--` makes git read `ref` as a revision only. Without it, a ref that
+                # names no revision but matches a file restores that file, discarding its
+                # changes. A remote branch's short name still checks out (git's DWIM).
+                repo.git.checkout(ref, "--")
             ac.effect(ref=ref, old_head=old_head, new_head=_head_sha(repo))
             ac.finish("ok")
             return {"checked_out": ref, "detached": repo.head.is_detached}
@@ -1018,7 +1146,7 @@ def register(mcp) -> None:
                 repo_path = validate_read_path(repo_path)
             else:
                 repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=action != "list")
 
             if action == "list":
                 remotes = [
@@ -1069,10 +1197,12 @@ def register(mcp) -> None:
         try:
             repo_path = validate_write_path(repo_path)
             validate_write_globs(repo_path, paths)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             # Use git binary to stage files; repo.index.add(["."])  would recurse
             # into .git/ internals. The git binary skips .git/ by design. (GHOST-1)
-            with ac.child("git.add"):
+            # Literal pathspecs: validate_write_globs checked these strings as paths, so git
+            # must stage exactly those paths, not what a glob or `:(magic)` in one matches.
+            with ac.child("git.add"), repo.git.custom_environment(GIT_LITERAL_PATHSPECS="1"):
                 repo.git.add("--", *paths)
             # The whole staged set after the call, read from the index: on an unborn branch
             # this used to echo the caller's arguments, so `src/` counted as one path
@@ -1117,7 +1247,7 @@ def register(mcp) -> None:
         )
         try:
             repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             # Enforced against the staged set, not the paths a prior git_add call named —
             # git_commit commits whatever is staged regardless of what staged it, so
             # git_add-only enforcement would be bypassable via any other staging path.
@@ -1216,7 +1346,7 @@ def register(mcp) -> None:
         ac = AuditCtx("git_push", "local", repo_path, params)
         try:
             repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             branch_name = branch or repo.active_branch.name
             # This verb is ungated, so it pushes one existing local branch to the
             # same-named remote branch and nothing else: never a refspec, a tag or
@@ -1305,7 +1435,8 @@ def register(mcp) -> None:
         ac = AuditCtx("git_pull", "local", repo_path, {"repo_path": repo_path, "remote": remote})
         try:
             repo_path = validate_write_path(repo_path)
-            repo = _open_repo(repo_path)
+            validate_remote_name(remote)
+            repo = _open_repo(repo_path, write=True)
             old_head = _head_sha(repo)
             with ac.child("git.pull", **{"githost.remote": remote}):
                 outcome = evaluate_fetch(repo.remotes[remote].pull())
@@ -1359,7 +1490,7 @@ def register(mcp) -> None:
             validate_tag_name(tag_name)
             if push:
                 validate_remote_name(remote)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             tag_msg = message or tag_name
             tag = repo.create_tag(tag_name, message=tag_msg)
             result = {"tag": tag_name, "sha": tag.commit.hexsha[:12]}
@@ -1455,7 +1586,7 @@ def register(mcp) -> None:
             root = str(canonical_path(config.worktree_root))
             if method == "list":
                 repo_path = validate_read_path(repo_path)
-                repo = _open_repo(repo_path)
+                repo = _open_repo(repo_path, write=False)
                 entries = parse_worktree_porcelain(repo.git.worktree("list", "--porcelain"))
                 for entry in entries:
                     entry["under_worktree_root"] = Path(entry["path"]).is_relative_to(root)
@@ -1464,7 +1595,7 @@ def register(mcp) -> None:
 
             repo_path = validate_write_path(repo_path)
             validate_worktree_name(name)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             # Validated like any other write target: worktree_root is a location, not a
             # grant, so an agent whose write roots do not cover it is refused here.
             dest = validate_write_path(worktree_destination(root, main_repo_name(repo), name))
@@ -1493,8 +1624,8 @@ def register(mcp) -> None:
                     base_ref = validate_ref_arg("base", base)
                 os.makedirs(root, exist_ok=True)
                 with ac.child("git.worktree", **{"githost.op": "add"}):
-                    repo.git.worktree("add", "-b", branch, dest, base_ref)
-                head_sha = _open_repo(dest).head.commit.hexsha
+                    repo.git.worktree("add", "-b", branch, "--", dest, base_ref)
+                head_sha = _open_repo(dest, write=True).head.commit.hexsha
                 ac.effect(path=dest, ref=branch, head_sha=head_sha, action="add")
                 ac.finish("ok")
                 return {
@@ -1566,7 +1697,7 @@ def register(mcp) -> None:
             # By name first, before anything touches the network.
             if reason := protected_branch_reason(branch, None):
                 raise ProtectedBranch(reason)
-            repo = _open_repo(repo_path)
+            repo = _open_repo(repo_path, write=True)
             if remote not in [r.name for r in repo.remotes]:
                 raise NoSuchRemote(f"No such remote '{remote}' in {repo_path}")
             try:
@@ -1616,8 +1747,11 @@ def register(mcp) -> None:
             # sha read before the push misreports if the local branch moved in between.
             # (A bare sha as the refspec source would pin it, but GitPython cannot parse
             # the push result for one.)
-            with contextlib.suppress(IndexError, KeyError, AttributeError):
-                pushed_sha = repo.remotes[remote].refs[branch].commit.hexsha
+            # Only through the fetch refspec's mapping: a tracking ref it does not map was
+            # not updated by this push (vikunja#1450).
+            if (dst := tracking_ref(repo, remote, branch)) is not None:
+                with contextlib.suppress(Exception):
+                    pushed_sha = git.Reference(repo, dst).commit.hexsha
             # git answers "[up to date]" and exit 0 for a push that moves nothing without
             # checking the lease at all: a stale `expected_sha` passed (CodeRabbit CR-12,
             # p4; probed on git 2.47.3). Nothing moved, so there is nothing to replace, and
@@ -1753,7 +1887,7 @@ def register(mcp) -> None:
             try:
                 with ac.child("git.clone"):
                     run_clone(url, tmp, clone_args(depth, branch))
-                cloned = _open_repo(tmp)
+                cloned = _open_repo(tmp, write=True)
                 # A clone writes every path of the tree, so a deny-scoped grant
                 # (developer's manifests/**) is checked against all of them (audit F-03).
                 listing = cloned.git.ls_files("-s", "-z")
