@@ -164,8 +164,11 @@ and `argument_filters` is a single regex over a field list with no conjunction. 
 parameter it would be ungateable, since restricting it would mean denying `git_branch`
 outright and losing `list` and `create` with it.
 
-Two behaviours worth knowing before you call it:
+Three behaviours worth knowing before you call it:
 
+- **`main`, `master` and the remote's default branch are refused**, the same rule
+  `git_push_force_with_lease` applies, and so is any branch when the remote's default
+  can't be determined. The refusal is audited as `denied:protected_branch`.
 - **A ref that is already absent is not reported as a deletion.** Git exits 0 and prints
   `[deleted]` for a branch that never existed, which would make a typo'd branch name
   indistinguishable from a successful cleanup while the real branch survives. The tool
@@ -615,6 +618,22 @@ audit_log_query(agent_id="sysadmin", tool="git_push", since="2026-05-20")
 destination `git_clone` computes. `allowed_repo_roots` remains
 as a deprecated alias of `allowed_write_roots` for any caller not yet migrated.
 
+The check also covers the directories git will use. After opening a repo, its git dir,
+common dir, object dir and work tree (when it has one) must each resolve inside the same
+root list, both as GitPython reports them and as `git rev-parse` resolves them, so a `.git`
+file or `core.worktree` (in the config or `config.worktree`) can't send git outside it.
+The object dir is checked before anything under it is read. Every object store in
+`objects/info/alternates`, followed recursively, must be inside the list too. The file is
+split on newlines only, as git reads it; an entry that is C-quoted or holds another control
+or line-break character is refused, and so is a link at `objects/info` or
+`info/alternates`. A linked worktree is opened when
+its main checkout is inside the list, and not otherwise.
+
+A policy value for `read_roots`, `write_roots`, `write_globs` or `write_globs_deny` that is
+present but not a list of strings refuses to load, naming the agent and the key. A key set
+to null is read as missing, an empty list. Read as an
+empty list, a scalar `write_globs` would have meant "no glob restriction".
+
 Resolution order (first match wins, see Architecture diagram above):
 
 1. `ALLOWED_REPO_ROOTS` env — the break-glass override, unchanged: applies the same root
@@ -660,7 +679,7 @@ A `workspace-policy.yml` grant can additionally narrow write access to a glob su
 `allowed_write_roots` via `write_globs` (allow) and `write_globs_deny` (deny) — e.g.
 scoping the writer agent to `docs/**` within a repo it otherwise has full write roots for.
 `validate_write_globs()` (`security.py`) enforces this in `git_add` (against the paths
-passed in) and again in `git_commit` (against the *full staged set*, since a commit
+passed in, which git then stages as literal paths, with no wildcard or pathspec magic) and again in `git_commit` (against the *full staged set*, since a commit
 commits whatever is staged regardless of what a prior `git_add` call itself validated).
 The deny list is evaluated after the allow list and wins — an allow pattern like
 `**/*.md` can never override a deny entry such as `**/AGENT_WORKSPACE.md`. An agent with

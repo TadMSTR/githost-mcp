@@ -205,6 +205,17 @@ def test_default_branch_rename_beats_a_stale_local_symref(env):
     assert remote_default_branch(env["clone"], "origin") == "feat"
 
 
+@pytest.mark.parametrize("sep", ["\x85", "\u2028", "\u2029", "\x1c"])
+def test_default_branch_name_with_a_unicode_line_break(env, sep):
+    """Only "\\n" ends an ls-remote line: a branch name holding a character
+    str.splitlines() breaks on is read whole, not lost to the local symref (audit R3-03)."""
+    clone = env["clone"]
+    name = f"rel{sep}ease"
+    listing = f"ref: refs/heads/{name}\tHEAD\nabc123\tHEAD"
+    with patch.object(type(clone.git), "ls_remote", return_value=listing):
+        assert remote_default_branch(clone, "origin") == name
+
+
 # --- git_worktree ----------------------------------------------------------------
 
 
@@ -322,6 +333,35 @@ def test_lease_push_up_to_date_with_the_right_sha_succeeds(tools, env):
     at = env["clone"].commit("origin/feat").hexsha
     out = tools["git_push_force_with_lease"](env["path"], "feat", at)
     assert out["pushed_sha"] == at and out["replaced_sha"] == at
+
+
+def _unmap_feat(env) -> None:
+    """A fetch refspec that maps main only, so no tracking ref records a push of feat."""
+    with env["clone"].config_writer() as cw:
+        cw.set_value('remote "origin"', "fetch", "+refs/heads/main:refs/remotes/origin/main")
+
+
+def test_lease_push_with_an_unmapped_branch_reports_no_sha(tools, env):
+    """With no refspec mapping the branch, the pre-push local sha used to be reported and
+    audited as what was sent. git_push reports None there; so does this tool now."""
+    old, new = _rewrite_feat(env)
+    _unmap_feat(env)
+    out = tools["git_push_force_with_lease"](env["path"], "feat", old)
+    assert env["origin"].commit("feat").hexsha == new
+    assert out["pushed_sha"] is None and out["replaced_sha"] == old, out
+    entry = _entries()[-1]
+    assert entry["effect"]["new_sha"] is None
+    assert "new_sha" in entry["effect_incomplete"]
+
+
+def test_lease_push_up_to_date_and_unmapped_still_checks_the_stale_sha(tools, env):
+    at = env["clone"].commit("origin/feat").hexsha
+    _unmap_feat(env)
+    out = tools["git_push_force_with_lease"](env["path"], "feat", "f" * 40)
+    assert "lease was never checked" in out["error"] and at in out["error"]
+    assert _entries()[-1]["result"] == "error:LeaseMismatch"
+    out = tools["git_push_force_with_lease"](env["path"], "feat", at)
+    assert "error" not in out, out
 
 
 @pytest.mark.parametrize("branch", ["main", "master"])

@@ -880,3 +880,73 @@ def test_set_log_paths_expand_a_leading_tilde_only(monkeypatch, tmp_path, value,
     config = load_config()
     assert config.log_file == expected.format(home=tmp_path)
     assert config.audit_log_file == expected.format(home=tmp_path)
+
+
+# --- a non-list grant value fails closed (githost-hardening-2026-12 p1) --------
+
+
+def _policy_with(tmp_path, entry, section="agents"):
+    policy_path = str(tmp_path / "workspace-policy.yml")
+    root = str(tmp_path / "repos")
+    _write_policy(
+        policy_path,
+        {
+            "version": 1,
+            "roots": [{"path": root}],
+            "default_read": "all",
+            "agents": {},
+            "explicit_agents": {},
+            section: {"writer": {"write_roots": [root], **entry}},
+        },
+    )
+    return policy_path, root
+
+
+def _load_as_writer(policy_path, monkeypatch):
+    monkeypatch.delenv("ALLOWED_REPO_ROOTS", raising=False)
+    monkeypatch.setenv("AGENT_ID", "writer")
+    monkeypatch.setenv("WORKSPACE_POLICY_PATH", policy_path)
+    reset_config()
+    return get_config()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("write_globs", "docs/**"),
+        ("write_globs_deny", "**/AGENT_WORKSPACE.md"),
+        ("write_globs", {"docs/**": True}),
+        ("write_globs", ["docs/**", 7]),
+        ("write_roots", "/somewhere"),
+    ],
+)
+def test_policy_non_list_grant_value_refuses_to_load(tmp_path, monkeypatch, key, value):
+    """A scalar write_globs read as [] meant "no glob restriction": fail open."""
+    policy_path, _ = _policy_with(tmp_path, {key: value})
+
+    with pytest.raises(ValueError, match=rf"{key} for agent 'writer' must be a list of strings"):
+        _load_as_writer(policy_path, monkeypatch)
+
+
+def test_policy_non_list_read_roots_refuses_to_load_for_explicit_agent(tmp_path, monkeypatch):
+    policy_path, _ = _policy_with(tmp_path, {"read_roots": "/x"}, section="explicit_agents")
+    with pytest.raises(ValueError, match="read_roots for agent 'writer'"):
+        _load_as_writer(policy_path, monkeypatch)
+
+
+def test_policy_list_grant_values_still_load(tmp_path, monkeypatch):
+    policy_path, root = _policy_with(
+        tmp_path, {"write_globs": ["docs/**"], "write_globs_deny": ["**/AGENT_WORKSPACE.md"]}
+    )
+    config = _load_as_writer(policy_path, monkeypatch)
+    assert config.write_globs == ["docs/**"]
+    assert config.write_globs_deny == ["**/AGENT_WORKSPACE.md"]
+    assert config.allowed_write_roots == [root]
+
+
+@pytest.mark.parametrize("entry", [{}, {"write_globs": None, "write_globs_deny": None}])
+def test_policy_missing_glob_keys_still_mean_no_globs(tmp_path, monkeypatch, entry):
+    policy_path, _ = _policy_with(tmp_path, entry)
+    config = _load_as_writer(policy_path, monkeypatch)
+    assert config.write_globs == []
+    assert config.write_globs_deny == []

@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.22.0] — 2026-12-14
+
+Hardening of the local git tools. No new tool and no new parameter. `git_diff` gains a
+`truncated` field. Several calls that used to succeed are now refused; each is listed below.
+
+### Security
+
+- **Caller strings no longer reach git as options.** `git_checkout`'s `ref` and
+  `git_log`'s `branch` are refused when they start with `-` or hold whitespace or control
+  characters, the rule `git_worktree`'s `base` already had. `git_checkout` also ends the
+  revision with `--`, so a ref that names no revision is an error rather than a path to
+  restore. A remote branch's short name still checks out. `git_pull` validates `remote`
+  like `git_push` does, and `git_worktree add` ends options before its path.
+- **`git_add` stages literal paths.** The write-glob scope is checked against the strings
+  passed, so git now reads them as literal paths too (`GIT_LITERAL_PATHSPECS`). **A
+  wildcard or `:(magic)` argument no longer expands: name the files or a directory.**
+- **The directories git uses must be inside the allowed roots.** A repo is refused when its
+  git dir, common dir, object dir or work tree resolves outside the roots the tool checks:
+  read roots for read tools, write roots for write tools. Each is checked both as GitPython
+  reports it and as git itself resolves it. Every object store listed in
+  `objects/info/alternates` (followed recursively) is checked the same way, the object dir
+  before anything under it is read. The file is split on newlines only, as git reads it;
+  an entry that is C-quoted or holds another control or line-break character is refused,
+  and so is a link at `objects/info` or `info/alternates`. A `.git` file,
+  `core.worktree` (in the repo's config or `config.worktree`) or an alternates entry could
+  previously point git elsewhere. A linked worktree whose main checkout is under a write
+  root is unaffected. **A worktree whose main checkout sits under a read-only root can no
+  longer be written through.**
+- **`git_branch_delete_remote` refuses `main`, `master` and the remote's default branch**,
+  the same rule `git_push_force_with_lease` applies, and also refuses when the default
+  can't be determined. Refusals are audited as `denied:protected_branch`. An absent branch
+  is still reported as `already_absent`.
+- **A workspace-policy grant value that is not a list of strings refuses to load.** A
+  scalar `write_globs` or `write_globs_deny` used to read as an empty list, which means no
+  glob restriction. `write_roots` and `read_roots` get the same check. A missing key, or
+  one present with a null value, still means none.
+
+### Fixed
+
+- **`git_diff` returns patch text.** It called the diff without patch generation, so `diff`
+  was always empty. `staged=True` compares HEAD to the index in the forward direction (a
+  staged new file used to read as deleted) and lists staged files on an unborn branch.
+  Patch text is capped at 200,000 bytes across all files, and the first 1,000 changed files
+  are listed. Each file's patch is read from git only while the cap has room, and git is
+  stopped at the cap, so a large change costs no more than the cap. `truncated` says when
+  a patch was cut or emptied, or a file was left out. A file whose patch git fails to
+  produce, or doesn't finish within 30 seconds, makes the call an error, never an empty
+  patch.
+- **`git_push` reports `pushed_sha` only from a ref the push updated** (vikunja#1450). It
+  read the tracking ref by name. A fetch refspec that doesn't map the branch leaves that ref
+  stale, and the stale sha was reported. It now follows the remote's fetch refspecs,
+  including negative ones. With no mapping, `pushed_sha` is `null` and the audit effect
+  names `new_sha` in `effect_incomplete`. `git_push_force_with_lease` now does the same:
+  it used to report the local sha read before the push in that case.
+
+### Tests
+
+- Tool-level tests for every write tool on a repo under a read-only root, for every write
+  tool on a `.git` file pointing into a read-only root, and for the guards above.
+- `git_diff` is tested against real git with a configured external diff command and diff
+  driver command, neither of which may run.
+
 ## [0.21.2] — 2026-11-15
 
 The tool surface is unchanged: no new tool, no new parameter.
