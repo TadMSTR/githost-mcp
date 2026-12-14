@@ -223,6 +223,10 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
     if repo.working_tree_dir is not None:
         dirs.append(("work tree", repo.working_tree_dir))
     check(dirs)
+    # The alternates too, before any git runs: git can read them while it sets up, and a
+    # planted FIFO or device there would hang or exhaust it before this check refused.
+    objects = os.path.join(repo.common_dir, "objects")
+    check(("alternate object store", p) for p in _alternate_dirs(objects))
     try:
         resolved = _git_dirs(repo)
     except (git.GitCommandError, ValueError):
@@ -230,7 +234,8 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
             f"Refusing {repo_path}: git could not report its directories"
         ) from None
     check(resolved.items())
-    check(("alternate object store", p) for p in _alternate_dirs(resolved["object dir"]))
+    if os.path.realpath(resolved["object dir"]) != os.path.realpath(objects):
+        check(("alternate object store", p) for p in _alternate_dirs(resolved["object dir"]))
 
 
 def _staged_paths(repo: git.Repo) -> list[str]:

@@ -6,6 +6,7 @@ Every test drives a tool function, not the helper behind it: the defects this fi
 were helpers that existed and were tested while the tool skipped them.
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -495,35 +496,58 @@ def test_quoted_alternates_entry_is_refused(fns, root, outside):
 
 
 def _git_show_within(fns, path, ref, seconds=10):
-    """Run git_show on a thread so a hang fails the test instead of the run."""
+    """Run git_show on a thread so a hang fails the test instead of the run.
+
+    On a hang the stuck thread's stack goes straight to the real stderr, so it reaches a
+    CI log even if the job is killed before pytest prints its report.
+    """
+    import sys
     import threading
+    import traceback
 
     box = {}
-    t = threading.Thread(target=lambda: box.update(r=fns["git_show"](path, ref=ref)), daemon=True)
+
+    def run():
+        try:
+            box["r"] = fns["git_show"](path, ref=ref)
+        except BaseException as e:  # surface it in the assertion, not as a lost thread
+            box["r"] = {"error": f"raised {type(e).__name__}: {e}"}
+
+    t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(seconds)
+    if t.is_alive():
+        stack = "".join(traceback.format_stack(sys._current_frames()[t.ident]))
+        print(f"\ngit_show hung; stuck thread:\n{stack}", file=sys.__stderr__, flush=True)
     assert not t.is_alive(), "git_show hung on the alternates file"
     return box["r"]
 
 
-@pytest.mark.parametrize("kind", ["fifo", "dev-zero-link", "oversized"])
+@pytest.mark.parametrize("kind", ["fifo", "device-link", "oversized"])
 def test_hostile_alternates_file_is_refused_without_hanging_or_reading_it_all(
     fns, root, remote, kind
 ):
     """The alternates file sits where the caller can write: a FIFO, a link to a device or
-    an oversized file is refused, never opened blocking or read whole."""
+    an oversized file is refused before any git runs, never opened blocking or read whole."""
     repo = git.Repo.init(root / "borrower", initial_branch="main")
     info = Path(repo.git_dir, "objects", "info")
     info.mkdir(parents=True, exist_ok=True)
     target = info / "alternates"
     if kind == "fifo":
         os.mkfifo(target)
-    elif kind == "dev-zero-link":
-        target.symlink_to("/dev/zero")
+    elif kind == "device-link":
+        # /dev/null, not /dev/zero: a regression must fail this test, not exhaust the runner.
+        target.symlink_to("/dev/null")
     else:
         target.write_text("# padding\n" * 10_000)
 
-    result = _git_show_within(fns, str(root / "borrower"), remote["clone"].head.commit.hexsha)
+    try:
+        result = _git_show_within(fns, str(root / "borrower"), remote["clone"].head.commit.hexsha)
+    finally:
+        if kind == "fifo":
+            # Release anything still blocked opening the FIFO for read.
+            with contextlib.suppress(OSError):
+                os.close(os.open(target, os.O_WRONLY | os.O_NONBLOCK))
 
     assert "alternates file" in result.get("error", ""), result
 
