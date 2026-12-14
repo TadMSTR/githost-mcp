@@ -552,6 +552,19 @@ def test_hostile_alternates_file_is_refused_without_hanging_or_reading_it_all(
     assert "alternates file" in result.get("error", ""), result
 
 
+def test_an_outside_store_is_refused_before_its_own_alternates_are_opened(fns, root, outside):
+    """The walk checks each store before descending, so nothing under an outside
+    directory is opened: here the outside store's alternates file is a FIFO, which an
+    open would report as "not a regular file"."""
+    os.mkfifo(Path(outside.git_dir, "objects", "info", "alternates"))
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, os.path.join(outside.git_dir, "objects"))
+
+    result = fns["git_log"](str(root / "borrower"))
+
+    assert "alternate object store is outside the allowed read roots" in result.get("error", "")
+
+
 def test_alternates_inside_the_roots_still_read(fns, root, remote):
     repo = git.Repo.init(root / "borrower", initial_branch="main")
     _alternates(repo, os.path.join(remote["clone"].git_dir, "objects"))

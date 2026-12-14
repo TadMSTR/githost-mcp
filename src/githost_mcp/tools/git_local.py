@@ -163,11 +163,14 @@ def _git_dirs(repo: git.Repo) -> dict[str, str]:
     return dirs
 
 
-def _alternate_dirs(objects: str) -> list[str]:
-    """Every object store git borrows from through `objects/info/alternates`, recursively.
+def _check_alternates(objects: str, check_one) -> None:
+    """Pass every object store git borrows from through `objects/info/alternates`,
+    recursively, to `check_one`, which raises to refuse it.
 
-    Relative entries are relative to the object dir that lists them. A C-quoted entry
-    (git's form for a path with a newline or a leading quote) is refused, not unquoted.
+    Each store is checked before its own alternates file is opened, so the walk never
+    reads under a directory outside the roots. Relative entries are relative to the
+    object dir that lists them. A C-quoted entry (git's form for a path with a newline
+    or a leading quote) is refused, not unquoted.
     """
     found: list[str] = []
     seen = {os.path.realpath(objects)}
@@ -189,8 +192,8 @@ def _alternate_dirs(objects: str) -> list[str]:
             found.append(path)
             if len(found) > MAX_ALTERNATES:
                 raise PathNotAllowed(f"more than {MAX_ALTERNATES} alternate object stores")
+            check_one(path)
             pending.append(path)
-    return found
 
 
 def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
@@ -217,6 +220,9 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
                     f"Refusing {repo_path}: its {label} is outside the allowed {kind} roots"
                 ) from None
 
+    def check_alternate(path: str) -> None:
+        check([("alternate object store", path)])
+
     # GitPython's view first: git runs with its cwd in GitPython's work tree, so that
     # has to be inside the roots before git is asked anything.
     dirs = [("git dir", repo.git_dir), ("common dir", repo.common_dir)]
@@ -226,7 +232,7 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
     # The alternates too, before any git runs: git can read them while it sets up, and a
     # planted FIFO or device there would hang or exhaust it before this check refused.
     objects = os.path.join(repo.common_dir, "objects")
-    check(("alternate object store", p) for p in _alternate_dirs(objects))
+    _check_alternates(objects, check_alternate)
     try:
         resolved = _git_dirs(repo)
     except (git.GitCommandError, ValueError):
@@ -235,7 +241,7 @@ def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
         ) from None
     check(resolved.items())
     if os.path.realpath(resolved["object dir"]) != os.path.realpath(objects):
-        check(("alternate object store", p) for p in _alternate_dirs(resolved["object dir"]))
+        _check_alternates(resolved["object dir"], check_alternate)
 
 
 def _staged_paths(repo: git.Repo) -> list[str]:
