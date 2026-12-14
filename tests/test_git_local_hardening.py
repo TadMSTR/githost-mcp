@@ -290,6 +290,21 @@ def test_git_branch_delete_remote_refuses_always_protected_names(fns, remote, tm
     assert _audit(tmp_path, "git_branch_delete_remote")[-1]["result"] == "denied:protected_branch"
 
 
+@pytest.mark.parametrize("branch", ["main", "master"])
+def test_git_branch_delete_remote_refuses_protected_names_before_the_network(
+    fns, remote, tmp_path, branch
+):
+    """By name first: an unreachable remote still answers with the protected-branch refusal."""
+    clone = remote["clone"]
+    clone.delete_remote("origin")
+    clone.create_remote("origin", "https://127.0.0.1:1/o/r.git")
+
+    result = fns["git_branch_delete_remote"](remote["path"], branch)
+
+    assert "always protected" in result.get("error", ""), result
+    assert _audit(tmp_path, "git_branch_delete_remote")[-1]["result"] == "denied:protected_branch"
+
+
 def test_git_branch_delete_remote_refuses_a_non_standard_remote_default(fns, remote, tmp_path):
     origin = remote["origin"]
     origin.git.branch("trunk", "main")
