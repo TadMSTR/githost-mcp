@@ -324,6 +324,35 @@ def test_lease_push_up_to_date_with_the_right_sha_succeeds(tools, env):
     assert out["pushed_sha"] == at and out["replaced_sha"] == at
 
 
+def _unmap_feat(env) -> None:
+    """A fetch refspec that maps main only, so no tracking ref records a push of feat."""
+    with env["clone"].config_writer() as cw:
+        cw.set_value('remote "origin"', "fetch", "+refs/heads/main:refs/remotes/origin/main")
+
+
+def test_lease_push_with_an_unmapped_branch_reports_no_sha(tools, env):
+    """With no refspec mapping the branch, the pre-push local sha used to be reported and
+    audited as what was sent. git_push reports None there; so does this tool now."""
+    old, new = _rewrite_feat(env)
+    _unmap_feat(env)
+    out = tools["git_push_force_with_lease"](env["path"], "feat", old)
+    assert env["origin"].commit("feat").hexsha == new
+    assert out["pushed_sha"] is None and out["replaced_sha"] == old, out
+    entry = _entries()[-1]
+    assert entry["effect"]["new_sha"] is None
+    assert "new_sha" in entry["effect_incomplete"]
+
+
+def test_lease_push_up_to_date_and_unmapped_still_checks_the_stale_sha(tools, env):
+    at = env["clone"].commit("origin/feat").hexsha
+    _unmap_feat(env)
+    out = tools["git_push_force_with_lease"](env["path"], "feat", "f" * 40)
+    assert "lease was never checked" in out["error"] and at in out["error"]
+    assert _entries()[-1]["result"] == "error:LeaseMismatch"
+    out = tools["git_push_force_with_lease"](env["path"], "feat", at)
+    assert "error" not in out, out
+
+
 @pytest.mark.parametrize("branch", ["main", "master"])
 def test_lease_push_to_a_protected_name_never_reaches_the_network(tools, env, branch):
     # No local origin/HEAD: any default-branch lookup would have to ask the remote, so

@@ -85,8 +85,8 @@ def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
 
     `write` names the root set the caller validated `repo_path` against. The directories
     git will actually use are checked against the same set: a `.git` gitfile
-    (`gitdir: <anywhere>`), or `core.worktree` on a bare-shaped directory, moves them away
-    from `repo_path`, and the path check alone never sees that.
+    (`gitdir: <anywhere>`), `core.worktree` or an alternates file moves them away from
+    `repo_path`, and the path check alone never sees that.
     """
     # expand_vars=False: GitPython runs os.path.expandvars() on the path by default, so
     # `<root>/$VAR` would pass validation as a literal path and then open wherever $VAR
@@ -98,32 +98,112 @@ def _open_repo(repo_path: str, *, write: bool) -> git.Repo:
     except git.NoSuchPathError:
         raise RepoNotFound(f"Path does not exist: {repo_path}") from None
     try:
-        check_repo_dirs(repo, write=write)
+        check_repo_dirs(repo, repo_path, write=write)
     except BaseException:
         repo.close()
         raise
     return repo
 
 
-def check_repo_dirs(repo: git.Repo, *, write: bool) -> None:
-    """Refuse a repo whose git dir, common dir or work tree is outside the caller's roots.
+# git itself stops following alternates five levels down; a list this long is refused.
+MAX_ALTERNATES = 64
 
-    Assumes no concurrent writer: git re-reads the `.git` file and `core.worktree` on every
-    later call, so a process that can write the checkout (the same uid, today) can repoint
-    them between this check and the operation. It stops a redirect planted beforehand.
+
+def _git_dirs(repo: git.Repo) -> dict[str, str]:
+    """The git dir, common dir, object dir and work tree as git, not GitPython, resolves them.
+
+    GitPython reads `core.worktree` only when the opened path is itself a git dir. git
+    honours it (and `config.worktree` under extensions.worktreeConfig) from a normal
+    checkout's `.git/config` too, so only git's own answer covers that layout.
     """
-    validate = validate_write_path if write else validate_read_path
-    dirs = {"git dir": repo.git_dir, "common dir": repo.common_dir}
-    if repo.working_tree_dir is not None:
-        dirs["work tree"] = repo.working_tree_dir
-    for label, path in dirs.items():
+    git_dir, common_dir, objects, bare = repo.git.rev_parse(
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--git-path",
+        "objects",
+        "--is-bare-repository",
+    ).splitlines()
+    dirs = {"git dir": git_dir, "common dir": common_dir, "object dir": objects}
+    if bare != "true":
+        # Fails when git has no work tree to use, and then no later command touches one.
+        with contextlib.suppress(git.GitCommandError):
+            dirs["work tree"] = repo.git.rev_parse("--show-toplevel")
+    return dirs
+
+
+def _alternate_dirs(objects: str) -> list[str]:
+    """Every object store git borrows from through `objects/info/alternates`, recursively.
+
+    Relative entries are relative to the object dir that lists them. A C-quoted entry
+    (git's form for a path with a newline or a leading quote) is refused, not unquoted.
+    """
+    found: list[str] = []
+    seen = {os.path.realpath(objects)}
+    pending = [objects]
+    while pending:
+        current = pending.pop()
         try:
-            validate(str(path))
-        except PathNotAllowed:
-            raise PathNotAllowed(
-                f"Refusing {repo.working_tree_dir or repo.git_dir}: its {label} is outside "
-                f"the allowed {'write' if write else 'read'} roots"
-            ) from None
+            with open(os.path.join(current, "info", "alternates"), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as e:
+            raise PathNotAllowed(f"cannot read an alternates file: {type(e).__name__}") from None
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith('"'):
+                raise PathNotAllowed("an alternates entry is quoted; refusing")
+            path = os.path.realpath(os.path.join(current, line))
+            if path in seen:
+                continue
+            seen.add(path)
+            found.append(path)
+            if len(found) > MAX_ALTERNATES:
+                raise PathNotAllowed(f"more than {MAX_ALTERNATES} alternate object stores")
+            pending.append(path)
+    return found
+
+
+def check_repo_dirs(repo: git.Repo, repo_path: str, *, write: bool) -> None:
+    """Refuse a repo when a directory git uses is outside the caller's roots.
+
+    Checks the git dir, common dir and work tree as GitPython reports them, the same
+    three plus the object dir as git itself resolves them, and every alternate object
+    store. The refusal names `repo_path` and the directory's label, never the outside path.
+
+    Assumes no concurrent writer: git re-reads the `.git` file, `core.worktree` and the
+    alternates on every later call, so a process that can write the checkout (the same
+    uid, today) can repoint them between this check and the operation. It stops a
+    redirect planted beforehand.
+    """
+    kind = "write" if write else "read"
+    validate = validate_write_path if write else validate_read_path
+
+    def check(dirs) -> None:
+        for label, path in dirs:
+            try:
+                validate(str(path))
+            except PathNotAllowed:
+                raise PathNotAllowed(
+                    f"Refusing {repo_path}: its {label} is outside the allowed {kind} roots"
+                ) from None
+
+    # GitPython's view first: git runs with its cwd in GitPython's work tree, so that
+    # has to be inside the roots before git is asked anything.
+    dirs = [("git dir", repo.git_dir), ("common dir", repo.common_dir)]
+    if repo.working_tree_dir is not None:
+        dirs.append(("work tree", repo.working_tree_dir))
+    check(dirs)
+    try:
+        resolved = _git_dirs(repo)
+    except (git.GitCommandError, ValueError):
+        raise PathNotAllowed(
+            f"Refusing {repo_path}: git could not report its directories"
+        ) from None
+    check(resolved.items())
+    check(("alternate object store", p) for p in _alternate_dirs(resolved["object dir"]))
 
 
 def _staged_paths(repo: git.Repo) -> list[str]:
@@ -147,8 +227,12 @@ def _gitea_host(gitea_url: str) -> str:
     return urlsplit(gitea_url).hostname or ""
 
 
-# Patch text git_diff returns across all files. Every changed file is still listed past it.
+# Patch bytes git_diff reads from git across all files, and the files it lists.
 MAX_DIFF_CHARS = 200_000
+MAX_DIFF_FILES = 1_000
+
+# No external diff drivers or textconv filters: both run commands named in git config.
+_DIFF_ARGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "-M"]
 
 
 def _change_type(d) -> str:
@@ -161,22 +245,50 @@ def _change_type(d) -> str:
     return "M"
 
 
-def diff_patches(diffs) -> tuple[list[dict], bool]:
-    """One entry per changed file, with at most MAX_DIFF_CHARS of patch text in total.
+def _bounded_patch(repo: git.Repo, args: list[str], limit: int) -> tuple[bytes, bool]:
+    """At most `limit` bytes of `git diff <args>`, and whether git had more.
 
-    Returns `(patches, truncated)`. A patch cut at the cap, and every one after it, has
-    its text shortened or emptied; `truncated` says so.
+    git is stopped once the limit is read, so a large change costs at most the limit in
+    memory, not the whole patch.
+    """
+    proc = repo.git.diff(*args, as_process=True)
+    try:
+        raw = proc.proc.stdout.read(limit + 1)
+    finally:
+        proc.proc.kill()
+        proc.proc.wait()
+        proc.proc.stdout.close()
+        proc.proc.stderr.close()
+    return raw[:limit], len(raw) > limit
+
+
+def diff_patches(repo: git.Repo, diffs, mode: list[str]) -> tuple[list[dict], bool]:
+    """One entry for each of the first MAX_DIFF_FILES changed files, with at most
+    MAX_DIFF_CHARS of patch text in total.
+
+    `diffs` are GitPython's patch-less entries. Each file's patch is read from git on its
+    own, only while budget is left, so git never produces more than the cap. Returns
+    `(patches, truncated)`: `truncated` says a file was left out or a patch was cut or
+    emptied at the cap.
     """
     patches: list[dict] = []
     budget = MAX_DIFF_CHARS
     truncated = False
-    for d in diffs:
-        raw = d.diff
-        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw or ""
-        if len(text) > budget:
-            text = text[:budget]
+    for i, d in enumerate(diffs):
+        if i == MAX_DIFF_FILES:
             truncated = True
-        budget -= len(text)
+            break
+        text = ""
+        if budget > 0:
+            paths = dict.fromkeys(p for p in (d.a_path, d.b_path) if p)
+            raw, cut = _bounded_patch(
+                repo, [*_DIFF_ARGS, *mode, "--", *(f":(literal){p}" for p in paths)], budget
+            )
+            truncated = truncated or cut
+            budget -= len(raw)
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            truncated = True
         patches.append({"file": d.b_path or d.a_path, "change_type": _change_type(d), "diff": text})
     return patches, truncated
 
@@ -758,7 +870,8 @@ def register(mcp) -> None:
         try:
             repo_path = validate_read_path(repo_path)
             repo = _open_repo(repo_path, write=False)
-            kwargs: dict = {"create_patch": True}
+            # The file list only: diff_patches reads each patch from git within the cap.
+            kwargs: dict = {"create_patch": False}
             if file_path:
                 kwargs["paths"] = [file_path]
             if not staged:
@@ -770,7 +883,8 @@ def register(mcp) -> None:
             else:
                 # Unborn branch: everything staged is new, as in _staged_paths.
                 diffs = repo.index.diff(git.NULL_TREE, **kwargs)
-            patches, truncated = diff_patches(diffs)
+            # `git diff --cached` is HEAD -> index, and against an empty tree when unborn.
+            patches, truncated = diff_patches(repo, diffs, ["--cached"] if staged else [])
 
             ac.finish("ok")
             return {
@@ -1342,6 +1456,11 @@ def register(mcp) -> None:
         succeed while carrying a branch that does not contain your latest commit —
         compare `pushed_sha` against local HEAD to confirm your work landed.
 
+        `pushed_sha` is null when the push succeeded but the remote's fetch refspec does
+        not map the branch to a remote-tracking ref, so nothing local records what was
+        sent. That is not a failed push: confirm with `git ls-remote <remote> <branch>`
+        instead.
+
         Args:
             repo_path: Absolute path to the local git repository.
             remote: Remote name (default: origin).
@@ -1364,8 +1483,8 @@ def register(mcp) -> None:
                 raise InvalidArgument(
                     f"'{branch_name}' is not a local branch: git_push pushes local branches only"
                 ) from None
-            # Captured before the push as a fallback; sent_sha() replaces it with what
-            # git actually pushed once the push has succeeded.
+            # Captured before the push only to flag a branch that moved during it;
+            # sent_sha() reports what git actually pushed, or None when nothing maps it.
             pushed_sha = head.commit.hexsha
             refspec = f"refs/heads/{branch_name}:refs/heads/{branch_name}"
             with ac.child("git.push", **{"githost.remote": remote}):
@@ -1417,7 +1536,8 @@ def register(mcp) -> None:
             # pushed_sha is the full sha of the ref that was pushed. A push can
             # genuinely succeed while carrying a branch that does not contain the
             # caller's latest commit (vikunja #289, id 300) — comparing this against
-            # local HEAD is the only way to tell. Full sha, to match `git ls-remote`.
+            # local HEAD is the only way to tell. Full sha, to match `git ls-remote`;
+            # None when no fetch refspec maps the branch (see the docstring).
             return {
                 "pushed": branch_name,
                 "pushed_sha": pushed_sha,
@@ -1748,22 +1868,23 @@ def register(mcp) -> None:
                     "summary": reason,
                 }
 
-            # Report what the push actually sent: the remote-tracking ref it updated. The
-            # sha read before the push misreports if the local branch moved in between.
-            # (A bare sha as the refspec source would pin it, but GitPython cannot parse
-            # the push result for one.)
-            # Only through the fetch refspec's mapping: a tracking ref it does not map was
-            # not updated by this push (vikunja#1450).
-            if (dst := tracking_ref(repo, remote, branch)) is not None:
-                with contextlib.suppress(Exception):
-                    pushed_sha = git.Reference(repo, dst).commit.hexsha
+            # Report what the push actually sent: the remote-tracking ref it updated, as
+            # git_push does. The sha read before the push misreports if the local branch
+            # moved in between. (A bare sha as the refspec source would pin it, but
+            # GitPython cannot parse the push result for one.) With no refspec mapping the
+            # branch, nothing records what was sent: None, named in effect_incomplete.
+            captured = pushed_sha
+            pushed_sha = sent_sha(repo, remote, branch, captured)
             # git answers "[up to date]" and exit 0 for a push that moves nothing without
             # checking the lease at all: a stale `expected_sha` passed (CodeRabbit CR-12,
             # p4; probed on git 2.47.3). Nothing moved, so there is nothing to replace, and
-            # claiming `replaced_sha: <expected>` would be false.
-            if lease_unchecked(push_info, branch) and pushed_sha != sha:
+            # claiming `replaced_sha: <expected>` would be false. Up to date means the
+            # remote equals the local branch, so the captured sha stands in for an
+            # unmapped tracking ref.
+            remote_at = pushed_sha or captured
+            if lease_unchecked(push_info, branch) and remote_at != sha:
                 reason = (
-                    f"{remote}/{branch} is already at {pushed_sha}, not at expected_sha {sha}; "
+                    f"{remote}/{branch} is already at {remote_at}, not at expected_sha {sha}; "
                     "nothing was pushed and the lease was never checked. Fetch, and pass the "
                     "sha the remote branch is really at."
                 )

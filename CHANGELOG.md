@@ -17,8 +17,11 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
   passed, so git now reads them as literal paths too (`GIT_LITERAL_PATHSPECS`). **A
   wildcard or `:(magic)` argument no longer expands: name the files or a directory.**
 - **The directories git uses must be inside the allowed roots.** A repo is refused when its
-  git dir, common dir or work tree resolves outside the roots the tool checks: read roots
-  for read tools, write roots for write tools. A `.git` file or `core.worktree` could
+  git dir, common dir, object dir or work tree resolves outside the roots the tool checks:
+  read roots for read tools, write roots for write tools. Each is checked both as GitPython
+  reports it and as git itself resolves it. Every object store listed in
+  `objects/info/alternates` (followed recursively) is checked the same way. A `.git` file,
+  `core.worktree` (in the repo's config or `config.worktree`) or an alternates entry could
   previously point git elsewhere. A linked worktree whose main checkout is under a write
   root is unaffected. **A worktree whose main checkout sits under a read-only root can no
   longer be written through.**
@@ -28,27 +31,29 @@ Hardening of the local git tools. No new tool and no new parameter. `git_diff` g
   is still reported as `already_absent`.
 - **A workspace-policy grant value that is not a list of strings refuses to load.** A
   scalar `write_globs` or `write_globs_deny` used to read as an empty list, which means no
-  glob restriction. `write_roots` and `read_roots` get the same check. A missing key still
-  means none.
+  glob restriction. `write_roots` and `read_roots` get the same check. A missing key, or
+  one present with a null value, still means none.
 
 ### Fixed
 
 - **`git_diff` returns patch text.** It called the diff without patch generation, so `diff`
   was always empty. `staged=True` compares HEAD to the index in the forward direction (a
   staged new file used to read as deleted) and lists staged files on an unborn branch.
-  Patch text is capped at 200,000 characters across all files, and `truncated` says when it
-  was cut. Every changed file is still listed.
+  Patch text is capped at 200,000 bytes across all files, and the first 1,000 changed files
+  are listed. Each file's patch is read from git only while the cap has room, and git is
+  stopped at the cap, so a large change costs no more than the cap. `truncated` says when
+  a patch was cut or emptied, or a file was left out.
 - **`git_push` reports `pushed_sha` only from a ref the push updated** (vikunja#1450). It
   read the tracking ref by name. A fetch refspec that doesn't map the branch leaves that ref
   stale, and the stale sha was reported. It now follows the remote's fetch refspecs,
   including negative ones. With no mapping, `pushed_sha` is `null` and the audit effect
-  names `new_sha` in `effect_incomplete`. `git_push_force_with_lease` reads its pushed sha
-  the same way.
+  names `new_sha` in `effect_incomplete`. `git_push_force_with_lease` now does the same:
+  it used to report the local sha read before the push in that case.
 
 ### Tests
 
-- Tool-level tests for every write tool on a repo under a read-only root, and for the guards
-  above.
+- Tool-level tests for every write tool on a repo under a read-only root, for every write
+  tool on a `.git` file pointing into a read-only root, and for the guards above.
 
 ## [0.21.2] — 2026-11-15
 

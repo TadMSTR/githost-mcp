@@ -400,6 +400,128 @@ def test_linked_worktree_inside_the_roots_still_opens(fns, remote, root):
     assert "error" not in checkout, checkout
 
 
+def _plant_core_worktree(clone, victim, *, worktree_config=False):
+    if worktree_config:
+        with clone.config_writer() as cw:
+            cw.set_value("core", "repositoryformatversion", "1")
+            cw.set_value("extensions", "worktreeConfig", "true")
+        Path(clone.git_dir, "config.worktree").write_text(f"[core]\n\tworktree = {victim}\n")
+    else:
+        with clone.config_writer() as cw:
+            cw.set_value("core", "worktree", str(victim))
+
+
+@pytest.fixture()
+def victim(tmp_path):
+    """A directory outside the roots, holding a file a redirected git would read."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "file.txt").write_text("OUTSIDE-SECRET\n")
+    return victim
+
+
+@pytest.mark.parametrize("worktree_config", [False, True], ids=["config", "config.worktree"])
+def test_core_worktree_in_a_normal_checkout_is_refused_for_a_read_tool(
+    fns, remote, victim, worktree_config
+):
+    """GitPython ignores core.worktree on a normal checkout; git honours it (audit F-01)."""
+    _plant_core_worktree(remote["clone"], victim, worktree_config=worktree_config)
+
+    result = fns["git_diff"](remote["path"])
+
+    assert "error" in result, result
+    assert "work tree is outside the allowed read roots" in result["error"]
+    assert "OUTSIDE-SECRET" not in json.dumps(result)
+    # The refusal names the caller's path, not the outside one (audit F-07).
+    assert str(victim) not in result["error"]
+    assert remote["path"] in result["error"]
+
+
+def test_core_worktree_in_a_normal_checkout_is_refused_for_a_write_tool(fns, remote, victim):
+    _plant_core_worktree(remote["clone"], victim)
+
+    result = fns["git_checkout"](remote["path"], ref="feat")
+
+    assert "work tree is outside the allowed write roots" in result.get("error", ""), result
+    assert not (victim / "feat.txt").exists()
+    assert (victim / "file.txt").read_text() == "OUTSIDE-SECRET\n"
+
+
+def _alternates(repo, *lines):
+    info = Path(repo.git_dir, "objects", "info")
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_text("".join(f"{line}\n" for line in lines))
+
+
+def test_alternates_outside_the_roots_are_refused(fns, root, outside):
+    """git reads every object store an alternates file lists (audit F-02)."""
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, os.path.join(outside.git_dir, "objects"))
+
+    result = fns["git_show"](str(root / "borrower"), ref=outside.head.commit.hexsha)
+
+    assert "alternate object store is outside the allowed read roots" in result.get("error", "")
+    assert "private.txt" not in json.dumps(result)
+
+
+def test_relative_alternates_outside_the_roots_are_refused(fns, root, outside):
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    objects = Path(repo.git_dir, "objects")
+    _alternates(repo, os.path.relpath(os.path.join(outside.git_dir, "objects"), objects))
+
+    result = fns["git_show"](str(root / "borrower"), ref=outside.head.commit.hexsha)
+
+    assert "alternate object store is outside" in result.get("error", ""), result
+
+
+def test_alternates_of_an_alternate_are_followed(fns, root, outside):
+    middle = git.Repo.init(root / "middle", initial_branch="main")
+    _alternates(middle, os.path.join(outside.git_dir, "objects"))
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, os.path.join(middle.git_dir, "objects"))
+
+    result = fns["git_show"](str(root / "borrower"), ref=outside.head.commit.hexsha)
+
+    assert "alternate object store is outside" in result.get("error", ""), result
+
+
+def test_quoted_alternates_entry_is_refused(fns, root, outside):
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, f'"{outside.git_dir}/objects"')
+
+    result = fns["git_show"](str(root / "borrower"), ref=outside.head.commit.hexsha)
+
+    assert "alternates entry is quoted" in result.get("error", ""), result
+
+
+def test_alternates_inside_the_roots_still_read(fns, root, remote):
+    repo = git.Repo.init(root / "borrower", initial_branch="main")
+    _alternates(repo, os.path.join(remote["clone"].git_dir, "objects"))
+    sha = remote["clone"].head.commit.hexsha
+
+    result = fns["git_show"](str(root / "borrower"), ref=sha)
+
+    assert "error" not in result, result
+
+
+def test_common_dir_outside_the_roots_is_refused(fns, root, outside, tmp_path):
+    """A linked worktree's git dir inside the roots, its commondir outside (audit F-05)."""
+    outside.git.worktree("add", "-b", "wt", str(tmp_path / "wt-out"))
+    admin = root / "admin"
+    import shutil
+
+    shutil.copytree(Path(outside.git_dir, "worktrees", "wt-out"), admin)
+    (admin / "commondir").write_text(f"{outside.git_dir}\n")
+    planted = root / "planted"
+    planted.mkdir()
+    (planted / ".git").write_text(f"gitdir: {admin}\n")
+    (admin / "gitdir").write_text(f"{planted / '.git'}\n")
+
+    result = fns["git_status"](str(planted))
+
+    assert "common dir is outside the allowed read roots" in result.get("error", ""), result
+
+
 @pytest.fixture()
 def split_roots(tmp_path, monkeypatch):
     """Read root `tmp_path/read` (holding the repos) and a separate write root."""
@@ -498,6 +620,42 @@ def test_write_tool_refuses_a_repo_under_a_read_only_root(split_roots, tmp_path,
     assert _audit(tmp_path, tool)[-1]["result"] == "error:PathNotAllowed"
 
 
+@pytest.mark.parametrize(
+    ("tool", "kwargs"), WRITE_CALLS, ids=[f"{t}-{i}" for i, (t, _) in enumerate(WRITE_CALLS)]
+)
+def test_write_tool_refuses_a_gitfile_into_a_read_only_root(split_roots, tmp_path, tool, kwargs):
+    """repo_path is in the write root, so only the repo-dir check can refuse: it pins
+    every write tool opening with write=True (audit F-05)."""
+    origin = git.Repo.init(tmp_path / "origin.git", bare=True, initial_branch="main")
+    repo = git.Repo.clone_from(origin.git_dir, split_roots["read"] / "proj")
+    _commit(repo, "file.txt", "hello\n")
+    repo.git.push("origin", "HEAD:refs/heads/main")
+    repo.git.push("origin", "HEAD:refs/heads/feat")
+    repo.git.branch("feat")
+    planted = split_roots["write"] / "planted"
+    planted.mkdir()
+    (planted / ".git").write_text(f"gitdir: {repo.git_dir}\n")
+    before = (
+        repo.head.commit.hexsha,
+        sorted(h.name for h in repo.heads),
+        sorted(h.name for h in origin.heads),
+        sorted(t.name for t in repo.tags),
+        sorted(r.name for r in repo.remotes),
+    )
+
+    result = split_roots["fns"][tool](str(planted), **kwargs)
+
+    assert "git dir is outside the allowed write roots" in result.get("error", ""), result
+    assert before == (
+        repo.head.commit.hexsha,
+        sorted(h.name for h in repo.heads),
+        sorted(h.name for h in origin.heads),
+        sorted(t.name for t in repo.tags),
+        sorted(r.name for r in repo.remotes),
+    )
+    assert _audit(tmp_path, tool)[-1]["result"] == "error:PathNotAllowed"
+
+
 # ---------------------------------------------------------------------------
 # Phase 3: git_diff
 # ---------------------------------------------------------------------------
@@ -574,6 +732,74 @@ def test_git_diff_caps_patch_text_and_says_so(fns, remote, monkeypatch):
     assert result["truncated"] is True
     assert sum(len(p["diff"]) for p in result["patches"]) == 30
     assert sorted(p["file"] for p in result["patches"]) == ["file.txt", "second.txt"]
+
+
+def test_git_diff_caps_the_number_of_files_and_says_so(fns, remote, monkeypatch):
+    monkeypatch.setattr("githost_mcp.tools.git_local.MAX_DIFF_FILES", 2)
+    path = remote["path"]
+    for name in ("a.txt", "b.txt", "c.txt"):
+        with open(os.path.join(path, name), "w") as f:
+            f.write("x\n")
+    remote["clone"].index.add(["a.txt", "b.txt", "c.txt"])
+
+    result = fns["git_diff"](path, staged=True)
+
+    assert len(result["patches"]) == 2
+    assert result["truncated"] is True
+
+
+def test_git_diff_reads_no_patch_once_the_budget_is_spent(fns, remote, monkeypatch):
+    """The cap bounds what git produces, not only what is returned (audit F-04)."""
+    from githost_mcp.tools import git_local
+
+    monkeypatch.setattr(git_local, "MAX_DIFF_CHARS", 30)
+    reads = []
+    real = git_local._bounded_patch
+
+    def counting(repo, args, limit):
+        raw, cut = real(repo, args, limit)
+        reads.append(len(raw))
+        return raw, cut
+
+    monkeypatch.setattr(git_local, "_bounded_patch", counting)
+    path = remote["path"]
+    for name in ("a.txt", "b.txt", "c.txt"):
+        with open(os.path.join(path, name), "w") as f:
+            f.write("a line long enough to spend the whole budget at once\n" * 50)
+    remote["clone"].index.add(["a.txt", "b.txt", "c.txt"])
+
+    result = fns["git_diff"](path, staged=True)
+
+    assert reads == [30]
+    assert [len(p["diff"]) for p in result["patches"]] == [30, 0, 0]
+    assert result["truncated"] is True
+
+
+def test_git_diff_does_not_run_a_textconv_command(fns, remote, tmp_path):
+    path = remote["path"]
+    marker = tmp_path / "textconv-ran"
+    with remote["clone"].config_writer() as cw:
+        cw.set_value('diff "evil"', "textconv", f"touch {marker}; cat")
+    with open(os.path.join(path, ".gitattributes"), "w") as f:
+        f.write("*.txt diff=evil\n")
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = fns["git_diff"](path)
+
+    assert "error" not in result, result
+    assert not marker.exists()
+
+
+def test_git_diff_reports_a_rename_with_both_sides(fns, remote):
+    clone = remote["clone"]
+    clone.git.mv("file.txt", "renamed.txt")
+
+    result = fns["git_diff"](remote["path"], staged=True)
+
+    [patch] = result["patches"]
+    assert patch["file"] == "renamed.txt" and patch["change_type"] == "R"
+    assert "rename to renamed.txt" in patch["diff"]
 
 
 # ---------------------------------------------------------------------------

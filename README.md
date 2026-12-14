@@ -619,12 +619,16 @@ destination `git_clone` computes. `allowed_repo_roots` remains
 as a deprecated alias of `allowed_write_roots` for any caller not yet migrated.
 
 The check also covers the directories git will use. After opening a repo, its git dir,
-common dir and work tree (when it has one) must each resolve inside the same root list, so
-a `.git` file or `core.worktree` can't send git outside it. A linked worktree is opened when
+common dir, object dir and work tree (when it has one) must each resolve inside the same
+root list, both as GitPython reports them and as `git rev-parse` resolves them, so a `.git`
+file or `core.worktree` (in the config or `config.worktree`) can't send git outside it.
+Every object store in `objects/info/alternates`, followed recursively, must be inside the
+list too; a C-quoted alternates entry is refused. A linked worktree is opened when
 its main checkout is inside the list, and not otherwise.
 
 A policy value for `read_roots`, `write_roots`, `write_globs` or `write_globs_deny` that is
-present but not a list of strings refuses to load, naming the agent and the key. Read as an
+present but not a list of strings refuses to load, naming the agent and the key. A key set
+to null is read as missing, an empty list. Read as an
 empty list, a scalar `write_globs` would have meant "no glob restriction".
 
 Resolution order (first match wins, see Architecture diagram above):
