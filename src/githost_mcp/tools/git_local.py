@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -299,6 +300,8 @@ def _gitea_host(gitea_url: str) -> str:
 # Patch bytes git_diff reads from git across all files, and the files it lists.
 MAX_DIFF_CHARS = 200_000
 MAX_DIFF_FILES = 1_000
+# Seconds a per-file `git diff` gets to exit once its stdout has ended.
+EXIT_WAIT_S = 10
 
 # No external diff drivers or textconv filters: both run commands named in git config.
 _DIFF_ARGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "-M"]
@@ -319,25 +322,27 @@ def _bounded_patch(repo: git.Repo, args: list[str], limit: int) -> tuple[bytes, 
 
     git is stopped once the limit is read, so a large change costs at most the limit in
     memory, not the whole patch. When git ran to the end, a non-zero exit raises
-    GitCommandError: a failed read is an error, never an empty patch.
+    GitCommandError: a failed read is an error, never an empty patch. stderr is never
+    read: git that hasn't exited within EXIT_WAIT_S of closing stdout (blocked on a full
+    stderr pipe, say) is killed, and that is an error too.
     """
     proc = repo.git.diff(*args, as_process=True)
     cut = True
+    status = None
     try:
         raw = proc.proc.stdout.read(limit + 1)
         cut = len(raw) > limit
+        if not cut:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                status = proc.proc.wait(timeout=EXIT_WAIT_S)
     finally:
-        if cut:
+        if status is None:
             proc.proc.kill()
-        else:
-            # Drained and discarded, so git can't block on a full stderr pipe before exiting.
-            while proc.proc.stderr.read(65536):
-                pass
-        status = proc.proc.wait()
+            proc.proc.wait()
         proc.proc.stdout.close()
         proc.proc.stderr.close()
     if not cut and status != 0:
-        raise git.GitCommandError(["git", "diff", *args], status)
+        raise git.GitCommandError(["git", "diff", *args], "killed" if status is None else status)
     return raw[:limit], cut
 
 

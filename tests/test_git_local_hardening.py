@@ -928,6 +928,60 @@ def test_git_diff_caps_patch_text_and_says_so(fns, remote, monkeypatch):
     assert sorted(p["file"] for p in result["patches"]) == ["file.txt", "second.txt"]
 
 
+def _fake_per_file_diff(monkeypatch, script):
+    """Every per-file `git diff` runs `sh -c script` instead; GitPython's file list is real."""
+    import subprocess
+    import types
+
+    def diff(self, *args, as_process=False, **kwargs):
+        if "--no-textconv" not in args:  # GitPython's own file listing
+            return self._call_process("diff", *args, as_process=as_process, **kwargs)
+        proc = subprocess.Popen(
+            ["sh", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        return types.SimpleNamespace(proc=proc)
+
+    monkeypatch.setattr(git.cmd.Git, "diff", diff, raising=False)
+
+
+def _git_diff_within(fns, path, seconds):
+    import threading
+
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("r", fns["git_diff"](path)), daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), "git_diff hung after the patch was read"
+    return box["r"]
+
+
+def test_git_diff_does_not_wait_on_a_process_holding_stderr(fns, remote, monkeypatch):
+    """git exits but a child it started keeps stderr open: the patch is read and the call
+    returns, never waiting for stderr to close."""
+    _fake_per_file_diff(monkeypatch, "printf 'patch'; (exec >/dev/null; sleep 4) & exit 0")
+    path = remote["path"]
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = _git_diff_within(fns, path, seconds=3)
+
+    assert [p["diff"] for p in result["patches"]] == ["patch"], result
+
+
+def test_git_diff_kills_a_git_that_does_not_exit_after_its_patch(fns, remote, monkeypatch):
+    from githost_mcp.tools import git_local
+
+    monkeypatch.setattr(git_local, "EXIT_WAIT_S", 0.5, raising=False)
+    _fake_per_file_diff(monkeypatch, "printf 'patch'; exec 1>&-; sleep 30")
+    path = remote["path"]
+    with open(os.path.join(path, "file.txt"), "w") as f:
+        f.write("changed\n")
+
+    result = _git_diff_within(fns, path, seconds=5)
+
+    assert "error" in result, result
+
+
 def test_git_diff_caps_the_number_of_files_and_says_so(fns, remote, monkeypatch):
     monkeypatch.setattr("githost_mcp.tools.git_local.MAX_DIFF_FILES", 2)
     path = remote["path"]
