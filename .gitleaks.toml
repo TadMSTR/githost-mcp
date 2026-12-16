@@ -8,9 +8,21 @@ title = "githost-mcp gitleaks config"
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Test fixtures use fake tokens that match credential patterns"
-# Anchored to the repo root, so only the top-level test tree is exempt.
+# Only the synthetic fixture values below are exempt, and only under tests/. A new
+# credential-shaped string in a test, a live response pasted in as a fixture say, is
+# reported like one anywhere else. Adding a fixture value means adding it here, exactly.
+# condition = "AND": a hit is skipped only when BOTH the path and the secret match. The
+# default OR would exempt these values everywhere, and all of tests/ again.
+[[allowlists]]
+description = "Synthetic test fixture tokens"
+condition = "AND"
+regexTarget = "secret"
 paths = [
     '''^tests/''',
+]
+regexes = [
+    '''^testsecret1234567890abcdef12345678$''',
+    '''^ghp_0123456789abcdef0123456789abcdef0123$''',
+    '''^glpat-fakefakefake12345678$''',
+    '''^gitea_tok_0123456789abcdef0123456789abcdef$''',
 ]

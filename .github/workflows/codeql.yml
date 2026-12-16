@@ -38,7 +38,6 @@ jobs:
       # Required to upload the SARIF results to the Security tab.
       security-events: write
       contents: read
-      actions: read
 
     strategy:
       fail-fast: false

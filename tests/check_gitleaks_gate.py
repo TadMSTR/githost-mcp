@@ -11,7 +11,8 @@ So this runs the gate TWO-SIDED:
   planted  a synthetic credential is committed into a throwaway copy — gitleaks must
            exit with LEAK_EXIT specifically, NOT merely non-zero: gitleaks uses 1 for
            an operational error, so "non-zero" would accept a scan that broke before
-           reading anything. This is the side that can actually fail.
+           reading anything. This is the side that can actually fail. It runs once per
+           place a config or option change could stop the scan looking (PLANTS below).
   clean    the real working tree — gitleaks must exit zero, so a gate that simply
            fails on everything is not mistaken for a working one.
 
@@ -39,7 +40,8 @@ REPO = Path(__file__).resolve().parent.parent
 # PAT-shaped string. The body below is not a credential and the `ghp_` prefix is only
 # ever joined to it in memory, which is what keeps the clean-side scan honest: if the
 # literal lived here, the real tree would scan dirty and the probe would be testing
-# itself.
+# itself. (This file is under tests/, but .gitleaks.toml exempts only four exact fixture
+# values there, not the directory.)
 #
 # THE BODY MUST HAVE REAL ENTROPY. This was originally 36 repeated 'A's, which read as
 # obviously-not-a-credential and was wrong for a reason worth recording:
@@ -89,6 +91,10 @@ SKIP = shutil.ignore_patterns(
 #   malformed --config    -> 1
 LEAK_EXIT = 42
 
+# The same --log-opts as secret-scan.yml's "Scan full history" step. Change both together:
+# the probe proves the command CI runs, and a probe with different options proves another.
+LOG_OPTS = "--all --full-history -m"
+
 
 def run_gitleaks(source: Path) -> int:
     """Exit code: 0 clean, LEAK_EXIT findings, anything else a scanner error."""
@@ -102,51 +108,114 @@ def run_gitleaks(source: Path) -> int:
             "--no-banner",
             "--exit-code",
             str(LEAK_EXIT),
+            f"--log-opts={LOG_OPTS}",
         ],
         capture_output=True,
         text=True,
     ).returncode
 
 
+def _git(work: Path) -> list[str]:
+    return ["git", "-C", str(work), "-c", "user.email=gate@test", "-c", "user.name=gate"]
+
+
+def _commit_then_remove(work: Path, rel: str) -> None:
+    """Commit the planted file, then delete it, so the secret exists only in history."""
+    git = _git(work)
+    target = work / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f'GITHUB_TOKEN = "{PLANTED}"\n')
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-qm", "planted"], check=True, capture_output=True)
+    # A detection then proves the scan reads history, which is what the scheduled
+    # full-history job relies on. Left in the tree, a working-tree-only scan would pass too.
+    subprocess.run([*git, "rm", "-q", rel], check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-qm", "removed"], check=True, capture_output=True)
+
+
+def _plant_in_merge_resolution(work: Path) -> None:
+    """Put the secret only in a hand-resolved merge conflict, then remove it.
+
+    Neither parent ever holds the planted line, so only a merge diff (-m) shows it.
+    """
+    git = _git(work)
+    rel = "merge_target.py"
+
+    def commit(text: str, msg: str) -> None:
+        (work / rel).write_text(text)
+        subprocess.run([*git, "add", rel], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-qm", msg], check=True, capture_output=True)
+
+    commit('TOKEN = "base"\n', "base")
+    subprocess.run([*git, "checkout", "-qb", "side"], check=True, capture_output=True)
+    commit('TOKEN = "side"\n', "side")
+    subprocess.run([*git, "checkout", "-q", "main"], check=True, capture_output=True)
+    commit('TOKEN = "main"\n', "main")
+    # Exits non-zero on the conflict, which is the point.
+    merge = subprocess.run([*git, "merge", "-q", "side"], capture_output=True, text=True)
+    if merge.returncode == 0:
+        raise RuntimeError("the merge did not conflict; the case is invalid")
+    commit(f'GITHUB_TOKEN = "{PLANTED}"\n', "resolve")
+    commit('TOKEN = "resolved"\n', "removed")
+
+
+# Each case must go red. They cover what a config or option change could quietly stop
+# the scan reading, not only "is the scanner on" (security audit 2026-12-16, F-01/F-02
+# and CR-01).
+PLANTS = [
+    ("repo root, in history only", lambda w: _commit_then_remove(w, "planted_secret.py")),
+    # .gitleaks.toml exempts four exact fixture values under tests/, not the directory.
+    (
+        "tests/, a value that is not a listed fixture",
+        lambda w: _commit_then_remove(w, "tests/planted_secret.py"),
+    ),
+    # The tests/ path is anchored to the repo root: a nested tests/ is not exempt either.
+    ("a nested x/tests/", lambda w: _commit_then_remove(w, "x/tests/planted_secret.py")),
+    # Without -m in LOG_OPTS, git log prints no diff for a merge commit.
+    ("only in a merge conflict resolution", _plant_in_merge_resolution),
+]
+
+
 def check_planted_fails() -> bool:
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp) / "repo"
-        shutil.copytree(REPO, work, ignore=SKIP)
-        # At the repo ROOT, not under tests/: this repo's .gitleaks.toml allowlists tests/
-        # for its fixture tokens, and the copy carries that config, so a secret planted
-        # there would go undetected and the probe would fail for the wrong reason.
-        (work / "planted_secret.py").write_text(f'GITHUB_TOKEN = "{PLANTED}"\n')
-
-        git = ["git", "-C", str(work), "-c", "user.email=gate@test", "-c", "user.name=gate"]
-        subprocess.run([*git[:3], "init", "-q", str(work)], check=True, capture_output=True)
-        subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
-        subprocess.run([*git, "commit", "-qm", "planted"], check=True, capture_output=True)
-        # Then delete it. The secret now exists only in history, so a detection
-        # proves the scan reads history, which is what the scheduled full-history
-        # job relies on. Left in the tree, a working-tree-only scan would pass too.
-        subprocess.run([*git, "rm", "-q", "planted_secret.py"], check=True, capture_output=True)
-        subprocess.run([*git, "commit", "-qm", "removed"], check=True, capture_output=True)
-        if (work / "planted_secret.py").exists():
-            print("FAIL  the planted file is still in the working tree; the probe is invalid")
-            return False
-
-        code = run_gitleaks(work)
-        if code == 0:
-            print(
-                "FAIL  planted secret was NOT detected — the gate cannot fail, so "
-                "its green result on the real tree means nothing."
+    for label, plant in PLANTS:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "repo"
+            shutil.copytree(REPO, work, ignore=SKIP)
+            # The copy carries the real .gitleaks.toml, so each case is judged by the
+            # config CI uses.
+            git = _git(work)
+            subprocess.run(
+                ["git", "init", "-q", "-b", "main", str(work)], check=True, capture_output=True
             )
-            return False
-        if code != LEAK_EXIT:
-            print(
-                f"FAIL  gitleaks exited {code}, not {LEAK_EXIT}. That is a scanner "
-                "ERROR, not a detection — the planted secret may never have been "
-                "read. Accepting any non-zero here would report a broken scan as a "
-                "working gate."
-            )
-            return False
-        print(f"ok    planted secret detected (gitleaks exit {code})")
-        return True
+            subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+            subprocess.run([*git, "commit", "-qm", "copy"], check=True, capture_output=True)
+            plant(work)
+            if PLANTED in "".join(
+                f.read_text(errors="replace") for f in work.rglob("*.py") if ".git" not in f.parts
+            ):
+                print(
+                    f"FAIL  [{label}] the planted value is still in the working tree; "
+                    "the probe is invalid"
+                )
+                return False
+
+            code = run_gitleaks(work)
+            if code == 0:
+                print(
+                    f"FAIL  [{label}] planted secret was NOT detected — the gate cannot "
+                    "fail there, so its green result on the real tree means nothing."
+                )
+                return False
+            if code != LEAK_EXIT:
+                print(
+                    f"FAIL  [{label}] gitleaks exited {code}, not {LEAK_EXIT}. That is a "
+                    "scanner ERROR, not a detection — the planted secret may never have "
+                    "been read. Accepting any non-zero here would report a broken scan "
+                    "as a working gate."
+                )
+                return False
+            print(f"ok    [{label}] planted secret detected (gitleaks exit {code})")
+    return True
 
 
 def check_clean_passes() -> bool:

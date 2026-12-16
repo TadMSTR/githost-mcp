@@ -35,7 +35,6 @@ jobs:
       # rather than being self-reported.
       id-token: write
       contents: read
-      actions: read
 
     steps:
       - name: Checkout
