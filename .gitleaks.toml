@@ -11,6 +11,8 @@ useDefault = true
 # Only the synthetic fixture values below are exempt, and only under tests/. A new
 # credential-shaped string in a test, a live response pasted in as a fixture say, is
 # reported like one anywhere else. Adding a fixture value means adding it here, exactly.
+# This file is not the only suppression gitleaks honours: an inline `gitleaks:allow` and
+# a root .gitleaksignore also skip a hit. Review those in a PR like this file.
 # condition = "AND": a hit is skipped only when BOTH the path and the secret match. The
 # default OR would exempt these values everywhere, and all of tests/ again.
 [[allowlists]]

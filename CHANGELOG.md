@@ -12,15 +12,18 @@ changes.
   zero rules, so any scan that loaded it reported "no leaks found" whatever the tree held.
   It now extends the default ruleset. The blanket `tests/` exemption is replaced by the four
   exact synthetic fixture values, exempt under `tests/` only, so a new credential-shaped
-  string in a test fails the scan. A full-history scan under the default rules finds
-  nothing else.
+  string in a test fails the scan unless an inline `gitleaks:allow` or a `.gitleaksignore`
+  entry suppresses it (gitleaks honours both; review them like the config). A full-history
+  scan under the default rules finds nothing else.
 - **Secret scanning in CI** (`secret-scan.yml`): gitleaks 8.30.1, pinned by version and
   archive SHA-256, on every PR and push to `main`, plus a weekly full-history scan.
   The scan passes `-m` to `git log`, so a line that exists only in a hand-resolved merge
   conflict is scanned too. `tests/check_gitleaks_gate.py` proves the gate can fail first:
   it plants a synthetic credential in throwaway copies (at the root, under `tests/`, under a
-  nested `tests/`, and only in a merge resolution), requires each scan to go red, then
-  requires the real tree to go green. The binary is staged in a `mktemp -d` before install.
+  nested `tests/`, and only in a merge resolution) and a listed fixture value outside
+  `tests/` (at the root, and under `tests2/`), requires each scan to go red, then requires
+  the real tree to go green. It reads the scan's `--log-opts` from the workflow and fails if
+  `-m` is missing. The binary is staged in a `mktemp -d` before install.
 - **CodeQL** (`codeql.yml`) for `python` and `actions`, `security-and-quality` queries.
 - **OSSF Scorecard** (`scorecard.yml`), results published.
 - **Dependabot** (`.github/dependabot.yml`): `uv` (the lock CI tests) and `github-actions`,

@@ -28,6 +28,7 @@ Run locally with:  python tests/check_gitleaks_gate.py
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+WORKFLOW = REPO / ".github" / "workflows" / "secret-scan.yml"
 
 # A synthetic GitHub PAT, assembled at runtime so that THIS FILE never contains a
 # PAT-shaped string. The body below is not a credential and the `ghp_` prefix is only
@@ -59,6 +61,12 @@ REPO = Path(__file__).resolve().parent.parent
 # published example key either — gitleaks allowlists several of those by default and
 # the probe would then pass for the wrong reason.
 PLANTED = "ghp_" + "x9Kq2mVb7TzR4nJ8pLw3sYd6HgF5cQa1BeN0"
+
+# One of the four fixture values .gitleaks.toml exempts, assembled the same way. It is
+# exempt only under tests/, so planted anywhere else it must still go red. Without these
+# cases, dropping the allowlist's `paths` (or loosening `^tests/` to `^tests`) would exempt
+# the value everywhere and the probe would stay green.
+LISTED_FIXTURE = "ghp_" + "0123456789abcdef" * 2 + "0123"
 
 # Directories that are large, regenerable, and not part of what the gate protects.
 SKIP = shutil.ignore_patterns(
@@ -91,9 +99,29 @@ SKIP = shutil.ignore_patterns(
 #   malformed --config    -> 1
 LEAK_EXIT = 42
 
-# The same --log-opts as secret-scan.yml's "Scan full history" step. Change both together:
-# the probe proves the command CI runs, and a probe with different options proves another.
-LOG_OPTS = "--all --full-history -m"
+# --log-opts is READ FROM secret-scan.yml's "Scan full history" step, not copied here. A
+# copy proves the probe's own options: with -m dropped from the workflow alone, a copied
+# value stayed green while CI went back to skipping merge resolutions.
+_LOG_OPTS_RE = re.compile(r'--log-opts="([^"]*)"')
+
+
+def workflow_log_opts() -> str:
+    """The --log-opts value the workflow's scan step passes. Raises unless there is exactly
+    one, and unless it has -m (the merge-resolution case below depends on it)."""
+    found = [
+        m.group(1)
+        for line in WORKFLOW.read_text().splitlines()
+        if not line.lstrip().startswith("#")
+        for m in _LOG_OPTS_RE.finditer(line)
+    ]
+    if len(found) != 1:
+        raise RuntimeError(f'expected one --log-opts="..." in {WORKFLOW.name}, found {len(found)}')
+    if "-m" not in found[0].split():
+        raise RuntimeError(f"{WORKFLOW.name} --log-opts lacks -m: {found[0]!r}")
+    return found[0]
+
+
+LOG_OPTS = workflow_log_opts()
 
 
 def run_gitleaks(source: Path) -> int:
@@ -119,12 +147,12 @@ def _git(work: Path) -> list[str]:
     return ["git", "-C", str(work), "-c", "user.email=gate@test", "-c", "user.name=gate"]
 
 
-def _commit_then_remove(work: Path, rel: str) -> None:
+def _commit_then_remove(work: Path, rel: str, value: str = PLANTED) -> None:
     """Commit the planted file, then delete it, so the secret exists only in history."""
     git = _git(work)
     target = work / rel
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(f'GITHUB_TOKEN = "{PLANTED}"\n')
+    target.write_text(f'GITHUB_TOKEN = "{value}"\n')
     subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
     subprocess.run([*git, "commit", "-qm", "planted"], check=True, capture_output=True)
     # A detection then proves the scan reads history, which is what the scheduled
@@ -170,6 +198,15 @@ PLANTS = [
     ),
     # The tests/ path is anchored to the repo root: a nested tests/ is not exempt either.
     ("a nested x/tests/", lambda w: _commit_then_remove(w, "x/tests/planted_secret.py")),
+    # A listed fixture value is exempt only under tests/: not at the root, not in a sibling.
+    (
+        "a listed fixture value at the repo root",
+        lambda w: _commit_then_remove(w, "planted_fixture.py", LISTED_FIXTURE),
+    ),
+    (
+        "a listed fixture value under tests2/",
+        lambda w: _commit_then_remove(w, "tests2/planted_fixture.py", LISTED_FIXTURE),
+    ),
     # Without -m in LOG_OPTS, git log prints no diff for a merge commit.
     ("only in a merge conflict resolution", _plant_in_merge_resolution),
 ]
