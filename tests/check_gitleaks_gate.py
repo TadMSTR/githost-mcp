@@ -160,8 +160,7 @@ def _plant_in_merge_resolution(work: Path) -> None:
 
 
 # Each case must go red. They cover what a config or option change could quietly stop
-# the scan reading, not only "is the scanner on" (security audit 2026-12-16, F-01/F-02
-# and CR-01).
+# the scan reading, not only "is the scanner on".
 PLANTS = [
     ("repo root, in history only", lambda w: _commit_then_remove(w, "planted_secret.py")),
     # .gitleaks.toml exempts four exact fixture values under tests/, not the directory.
