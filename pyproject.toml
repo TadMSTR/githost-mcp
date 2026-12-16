@@ -115,7 +115,13 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 source = ["githost_mcp"]
 
 [tool.coverage.report]
-# Repo-standards Baseline 80% floor, reached in build
-# githost-mcp-baseline-and-ci-2026-07 (Phase 3). Measured coverage sits above this.
-fail_under = 80
+# Measured 93.52% on 2026-12-16 (v0.22.0 + the security-baseline PR; 1681 tests, the
+# same total on Python 3.11, 3.12, 3.13 and 3.14), with ci.yml's command:
+#   uv run --frozen pytest --cov=githost_mcp --cov-report=term-missing
+# The floor is that number rounded down, a ratchet. It was 80, the repo-standards Baseline
+# set in githost-mcp-baseline-and-ci-2026-07, which by then permitted a thirteen-point drop
+# unremarked. The date is the point: an undated floor cannot be told from a stale one. If
+# a change makes this impractical, lower it deliberately and record the new number and
+# date here — do not delete the line.
+fail_under = 93
 show_missing = true
