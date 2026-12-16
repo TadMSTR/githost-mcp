@@ -12,7 +12,8 @@ build/
 .env
 .env.local
 *.env
-core.*
+# Core dumps: numeric suffix only. A bare core.* would also ignore any core.py module.
+core.[0-9]*
 .pytest_cache/
 .coverage
 htmlcov/
