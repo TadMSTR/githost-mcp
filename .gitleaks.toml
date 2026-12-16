@@ -1,7 +1,16 @@
 title = "githost-mcp gitleaks config"
 
+# LOAD-BEARING. A .gitleaks.toml with no [[rules]] and no [extend] is a complete config
+# with zero rules: every scan that reads it reports "no leaks found". This file was that
+# from v0.1.0 until 2026-12-16, when tests/check_gitleaks_gate.py, planting a synthetic
+# PAT, was the first thing to notice. Measured with gitleaks 8.30.1: the planted PAT exits
+# 42 with no config, 0 under the old file, 42 with this key.
+[extend]
+useDefault = true
+
 [allowlist]
 description = "Test fixtures use fake tokens that match credential patterns"
+# Anchored to the repo root, so only the top-level test tree is exempt.
 paths = [
-    "tests/",
+    '''^tests/''',
 ]

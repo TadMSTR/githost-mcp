@@ -16,3 +16,7 @@ core.*
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Key material (repo standard B6). Nothing in this repo needs a key file.
+*.key
+*.pem

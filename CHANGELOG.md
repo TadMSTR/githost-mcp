@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+Repository security baseline. CI and repository metadata only: nothing the server imports
+changes.
+
+### Security
+
+- **`.gitleaks.toml` had no rules.** It set an allowlist but neither `[[rules]]` nor
+  `[extend] useDefault = true`, and gitleaks reads such a file as a complete config with
+  zero rules, so any scan that loaded it reported "no leaks found" whatever the tree held.
+  It now extends the default ruleset, and the `tests/` allowlist is anchored to the repo
+  root. A full-history scan under the default rules finds nothing outside `tests/`.
+- **Secret scanning in CI** (`secret-scan.yml`): gitleaks 8.30.1, pinned by version and
+  archive SHA-256, on every PR and push to `main`, plus a weekly full-history scan.
+  `tests/check_gitleaks_gate.py` proves the gate can fail first: it plants a synthetic
+  credential in a throwaway copy, requires the scan to go red, then requires the real
+  tree to go green.
+- **CodeQL** (`codeql.yml`) for `python` and `actions`, `security-and-quality` queries.
+- **OSSF Scorecard** (`scorecard.yml`), results published.
+- **Dependabot** (`.github/dependabot.yml`): `uv` (the lock CI tests) and `github-actions`,
+  with codeql-action grouped on both the version and security channels.
+- `.github/CODEOWNERS`, and `*.key` / `*.pem` in `.gitignore`.
+
+### Changed
+
+- The coverage floor is ratcheted from 80 to 93, the measured total (93.52% on Python 3.11
+  to 3.14, 2026-12-16), and the comment above it records the number and the date.
+
 ## [0.22.0] — 2026-12-14
 
 Hardening of the local git tools. No new tool and no new parameter. `git_diff` gains a
