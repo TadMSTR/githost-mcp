@@ -12,8 +12,9 @@ changes.
   zero rules, so any scan that loaded it reported "no leaks found" whatever the tree held.
   It now extends the default ruleset. The blanket `tests/` exemption is replaced by the four
   exact synthetic fixture values, exempt under `tests/` only, so a new credential-shaped
-  string in a test fails the scan unless an inline `gitleaks:allow` or a `.gitleaksignore`
-  entry suppresses it (gitleaks honours both; review them like the config). A full-history
+  string in a test fails the scan unless gitleaks' inline allow comment or a
+  `.gitleaksignore` entry suppresses it (gitleaks honours both; review them like the
+  config). A full-history
   scan under the default rules finds nothing else.
 - **Secret scanning in CI** (`secret-scan.yml`): gitleaks 8.30.1, pinned by version and
   archive SHA-256, on every PR and push to `main`, plus a weekly full-history scan.
