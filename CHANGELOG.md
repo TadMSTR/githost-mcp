@@ -2,10 +2,44 @@
 
 ## [Unreleased]
 
-Repository security baseline. CI and repository metadata only: nothing the server imports
-changes.
+## [0.23.0] — 2026-12-26
+
+`woodpecker_list_pipelines` can filter by commit. The release also carries the repository
+security baseline, which changes CI and repository metadata only.
+
+### Added
+
+- **`commit` filter on `woodpecker_list_pipelines`**: a full sha, or a prefix of at least 7
+  lowercase hex characters. A 40- or 64-character value matches only that exact sha. Any
+  other value (uppercase, non-hex, fewer than 7 characters) is refused before a request is
+  made. Woodpecker has no server-side commit filter and silently ignores unknown query
+  parameters, so the value is never sent: rows are matched here.
+- **`scanned` and `scan_complete`** in the response when `commit` or `ref` is set.
+  `scanned` is the number of rows read. `scan_complete` is true only when the scan read
+  through to the oldest pipeline the server filters allow and returned every match it read.
+  It is false when the scan stopped first, at `limit` matches or at the 250-row bound, or at
+  a page body that is not a list.
+  An empty list with `scan_complete: false` does not mean no pipeline ran. A row that a
+  pipeline created mid-scan pushes onto the next page is returned once. A pipeline deleted
+  mid-scan pulls every older row up one place, so one row can fall between two pages
+  unread: `scan_complete: true` is not proof against concurrent deletions.
+
+### Changed
+
+- **The exact-`ref` filter scans past the first page.** It used to read one page, which
+  asked for 100 rows but got 50 (Woodpecker v3.21.0 caps a page at 50), so a page of
+  near-misses (Woodpecker matches `ref` as a substring) could return fewer rows than
+  `limit` even when more matches existed. `ref` and `commit` now share a bounded scan:
+  pages of 50, stopping at `limit` matches, at the end of the history (an empty page, or a
+  page shorter than one already served), or at 5 pages, which caps the requests one call
+  makes. The end is never inferred from the page size asked for, since the server can
+  lower it. With neither filter set, the tool still makes one request with
+  `perPage=limit` and returns the same fields as before.
 
 ### Security
+
+- **docutils 0.23 → 0.23.2 in the lock** (dev only, through `readme-renderer`), for two
+  published advisories that failed the dependency audit.
 
 - **`.gitleaks.toml` had no rules.** It set an allowlist but neither `[[rules]]` nor
   `[extend] useDefault = true`, and gitleaks reads such a file as a complete config with
@@ -31,7 +65,7 @@ changes.
   with codeql-action grouped on both the version and security channels.
 - `.github/CODEOWNERS`, and `*.key` / `*.pem` in `.gitignore`.
 
-### Changed
+### CI
 
 - The coverage floor is ratcheted from 80 to 93, the measured total (93.52% on Python 3.11
   to 3.14, 2026-12-16), and the comment above it records the number and the date.

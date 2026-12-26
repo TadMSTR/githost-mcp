@@ -198,7 +198,8 @@ as well: `git_push` pushes one existing local branch to the same-named remote br
 
 The `ref` of `gitea_commit_status` and `github_commit_checks`, and the `branch`/`ref`
 filters of `woodpecker_list_pipelines`, go through `validate_ref`: a SHA or a plain
-branch/tag name. As of 0.21.0 it accepts a leading `_` and `#`, which are valid branch names, and
+branch/tag name. Its `commit` filter is not a ref: it must be 7 to 64 lowercase hex
+characters. As of 0.21.0 it accepts a leading `_` and `#`, which are valid branch names, and
 refuses a path component that starts with `.` and a `.lock` suffix.
 
 `git_remote` refuses a URL that embeds credentials rather than redacting it — unlike text
@@ -322,6 +323,15 @@ id comes back separately as `internal_id`, for reference only; no tool accepts i
   page is still found. Rows carry `commit` and a bounded `message`. Woodpecker matches
   `ref` as a substring (`refs/pull/1` also finds PR 12), so the rows are then kept only
   where `ref` is an exact match: pass the full ref, e.g. `refs/pull/12/head`.
+  `commit` (a full sha, or a prefix of 7+ lowercase hex characters) keeps only that
+  commit's pipelines. Woodpecker has no commit filter, so it is applied client-side and
+  never sent. With `ref` or `commit`, up to 5 pages of 50 rows (Woodpecker's own
+  maximum) are read until `limit` rows match, and the result adds `scanned` (rows read)
+  and `scan_complete` (false when the scan stopped before the oldest row, or dropped
+  matches past `limit`, so older matches may exist). A pipeline deleted mid-scan can
+  shift one older row past the scan unseen, so `scan_complete: true` is not proof
+  against concurrent deletions. Combine `commit`
+  with `branch`, `event` or `after` to narrow the scan on a busy repo.
 - `woodpecker_restart` re-runs a pipeline's original event at that pipeline's commit, so
   an event-specific failure reproduces. That includes tag, release, deployment and cron
   pipelines (re-running whatever they publish or deploy) and old commits. `woodpecker_trigger` creates a `manual` run
