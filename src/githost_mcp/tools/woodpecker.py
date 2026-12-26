@@ -65,6 +65,15 @@ _NO_LOG_STATES = frozenset({"pending", "created", "blocked", "skipped"})
 _RFC3339_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})\Z")
 # Commit messages and step errors are caller-facing text from the forge: bound them.
 _TEXT_MAX = 300
+# A commit filter value: a full SHA-1 (40) or SHA-256 (64) object name, or a prefix of at
+# least 7. Lowercase only, so the audit record shows exactly what was sent.
+_COMMIT_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
+_FULL_SHA_LENGTHS = (40, 64)
+# The client-side filters (exact `ref`, `commit`) read pages of this size, and at most this
+# many of them. The bound caps the requests one tool call makes to Woodpecker at 5
+# (500 pipelines), however sparse the matches are.
+_SCAN_PAGE_SIZE = 100
+_SCAN_MAX_PAGES = 5
 
 log = structlog.get_logger(__name__)
 
@@ -305,6 +314,51 @@ def _pipeline_row(p: dict) -> dict:
     }
 
 
+def _commit_matches(row_commit: Any, commit: str) -> bool:
+    if not isinstance(row_commit, str):
+        return False
+    if len(commit) in _FULL_SHA_LENGTHS:
+        return row_commit == commit
+    return row_commit.startswith(commit)
+
+
+async def _scan_pipelines(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    params: dict[str, Any],
+    limit: int,
+    ref: str | None,
+    commit: str | None,
+) -> tuple[list[dict], int, bool]:
+    """Read pages until `limit` rows match the client-side filters, or the history ends.
+
+    Returns (matching rows, rows read, scan_complete). `scan_complete` is true only when
+    the last page read was short, i.e. there is no older row left to read.
+    """
+    matches: list[dict] = []
+    scanned = 0
+    for page in range(1, _SCAN_MAX_PAGES + 1):
+        resp = await client.get(
+            url, headers=headers, params={**params, "page": page, "perPage": _SCAN_PAGE_SIZE}
+        )
+        _check_response(resp)
+        data = resp.json()
+        rows = data if isinstance(data, list) else []
+        scanned += len(rows)
+        for raw in rows:
+            row = _pipeline_row(raw)
+            if ref is not None and row["ref"] != ref:
+                continue
+            if commit is not None and not _commit_matches(row["commit"], commit):
+                continue
+            matches.append(row)
+        complete = len(rows) < _SCAN_PAGE_SIZE
+        if complete or len(matches) >= limit:
+            return matches[:limit], scanned, complete
+    return matches, scanned, False
+
+
 def _view_args(
     mode: str | None, offset: int, limit: int, grep: str | None, context: int
 ) -> dict | None:
@@ -380,15 +434,16 @@ def register(mcp) -> None:
         branch: str | None = None,
         event: str | None = None,
         ref: str | None = None,
+        commit: str | None = None,
         before: str | None = None,
         after: str | None = None,
     ) -> dict:
         """List pipeline runs for a Woodpecker repository, newest first.
 
-        Filters are applied by the Woodpecker server, so a failure older than the most
-        recent page is still found. Each row's `pipeline_id` is the per-repo pipeline
-        number that woodpecker_status, woodpecker_get_logs and the other tools take;
-        `internal_id` is the global id and is not accepted anywhere.
+        Filters other than `commit` are applied by the Woodpecker server, so a failure
+        older than the most recent page is still found. Each row's `pipeline_id` is the
+        per-repo pipeline number that woodpecker_status, woodpecker_get_logs and the other
+        tools take; `internal_id` is the global id and is not accepted anywhere.
 
         Args:
             repo: Repository in 'owner/repo' format.
@@ -401,12 +456,21 @@ def register(mcp) -> None:
                 cron, manual.
             ref: Only pipelines whose ref is exactly this (e.g. 'refs/pull/12/head').
                 The server's own filter is a substring match, so `refs/pull/1` would also
-                return PR 12's pipelines. The filter is still sent, to narrow the page, and
-                the rows are then kept only on an exact match. With `ref`, up to 100 rows
-                are requested before that filter, so a page of near-misses can still return
-                fewer than `limit` rows.
+                return PR 12's pipelines. The filter is still sent, to narrow the pages, and
+                the rows are then kept only on an exact match.
+            commit: Only pipelines for this commit: a full sha, or a prefix of at least 7
+                lowercase hex characters. Woodpecker has no commit filter, so this one is
+                applied here, to the rows the server returns. Combine it with `branch`,
+                `event` or `after` to narrow the scan on a busy repo.
             before: Only pipelines created before this RFC3339 time.
             after: Only pipelines created after this RFC3339 time.
+
+        With `ref` or `commit`, pages of 100 rows are read until `limit` rows match, the
+        history ends, or 500 rows have been read. The result then also carries `scanned`
+        (rows read) and `scan_complete`: true when the scan reached the oldest matching
+        pipeline, false when it stopped first (at `limit` matches, or at the 500-row
+        bound), so older matches may exist. An empty list with `scan_complete: false` does
+        not mean no pipeline ran.
         """
         if not _REPO_RE.match(repo):
             return audit_rejection(
@@ -438,11 +502,15 @@ def register(mcp) -> None:
             if ref is not None:
                 # Woodpecker v3.19.0 matches `ref` as a substring (GetPipelines sets
                 # RefContains; the datastore applies a LIKE), so the rows are filtered to an
-                # exact match below (vikunja#1449). The full page is requested so that rows
-                # dropped there do not shrink the result below `limit` more than they must.
+                # exact match by the scan (vikunja#1449).
                 validate_ref(ref)
                 params["ref"] = ref
-                params["perPage"] = 100
+            # `commit` is never sent: Woodpecker v3.21.0's GetPipelines has no commit
+            # filter and ignores unknown parameters, so it would return an unfiltered page.
+            if commit is not None and not _COMMIT_RE.match(commit):
+                raise InvalidArgument(
+                    "commit must be 7 to 64 lowercase hex characters (a sha or a prefix)"
+                )
             if before is not None:
                 _validate_rfc3339("before", before)
                 params["before"] = before
@@ -453,30 +521,38 @@ def register(mcp) -> None:
             return audit_rejection(
                 "woodpecker_list_pipelines", "woodpecker", repo, "invalid_argument", str(e)
             )
-        ac = AuditCtx(
-            "woodpecker_list_pipelines",
-            "woodpecker",
-            repo,
-            {"repo": repo, **{k: v for k, v in params.items() if k != "page"}},
-        )
+        scan = ref is not None or commit is not None
+        audit_args = {"repo": repo, **{k: v for k, v in params.items() if k != "page"}}
+        if scan:
+            audit_args["perPage"] = _SCAN_PAGE_SIZE
+        if commit is not None:
+            audit_args["commit"] = commit
+        ac = AuditCtx("woodpecker_list_pipelines", "woodpecker", repo, audit_args)
         try:
             owner, name = repo.split("/", 1)
             base = _woodpecker_base()
             headers = _woodpecker_headers()
             async with async_client("woodpecker", timeout=15.0) as client:
                 repo_id = await _woodpecker_repo_id(client, base, headers, owner, name)
-                resp = await client.get(
-                    f"{base}/repos/{repo_id}/pipelines",
-                    headers=headers,
-                    params=params,
-                )
+                url = f"{base}/repos/{repo_id}/pipelines"
+                if scan:
+                    del params["page"], params["perPage"]
+                    rows, scanned, complete = await _scan_pipelines(
+                        client, url, headers, params, limit, ref, commit
+                    )
+                    ac.finish("ok")
+                    return {
+                        "repo": repo,
+                        "pipelines": rows,
+                        "scanned": scanned,
+                        "scan_complete": complete,
+                    }
+                resp = await client.get(url, headers=headers, params=params)
                 _check_response(resp)
                 data = resp.json()
             # perPage is the server's own bound; the slice is a guard against a server
             # that ignores it (the bug this replaced sent `limit`, and got 50 back).
             pipelines = [_pipeline_row(p) for p in (data if isinstance(data, list) else [])]
-            if ref is not None:
-                pipelines = [p for p in pipelines if p["ref"] == ref]
             ac.finish("ok")
             return {"repo": repo, "pipelines": pipelines[:limit]}
         except Exception as e:

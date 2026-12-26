@@ -2,8 +2,32 @@
 
 ## [Unreleased]
 
-Repository security baseline. CI and repository metadata only: nothing the server imports
-changes.
+## [0.23.0] — 2026-12-26
+
+`woodpecker_list_pipelines` can filter by commit. The release also carries the repository
+security baseline, which changes CI and repository metadata only.
+
+### Added
+
+- **`commit` filter on `woodpecker_list_pipelines`**: a full sha, or a prefix of at least 7
+  lowercase hex characters. A 40- or 64-character value matches only that exact sha. Any
+  other value (uppercase, non-hex, fewer than 7 characters) is refused before a request is
+  made. Woodpecker has no server-side commit filter and silently ignores unknown query
+  parameters, so the value is never sent: rows are matched here.
+- **`scanned` and `scan_complete`** in the response when `commit` or `ref` is set.
+  `scanned` is the number of rows read. `scan_complete` is true only when the scan read
+  through to the oldest pipeline the server filters allow. It is false when the scan stopped
+  first, at `limit` matches or at the 500-row bound. An empty list with
+  `scan_complete: false` does not mean no pipeline ran.
+
+### Changed
+
+- **The exact-`ref` filter scans past the first page.** It used to read one page of 100,
+  so a page of near-misses (Woodpecker matches `ref` as a substring) could return fewer
+  rows than `limit` even when more matches existed. `ref` and `commit` now share a bounded
+  scan: pages of 100, stopping at `limit` matches, a short page, or 5 pages, which caps the
+  requests one call makes. With neither filter set, the tool still makes one request with
+  `perPage=limit` and returns the same fields as before.
 
 ### Security
 
@@ -31,7 +55,7 @@ changes.
   with codeql-action grouped on both the version and security channels.
 - `.github/CODEOWNERS`, and `*.key` / `*.pem` in `.gitignore`.
 
-### Changed
+### CI
 
 - The coverage floor is ratcheted from 80 to 93, the measured total (93.52% on Python 3.11
   to 3.14, 2026-12-16), and the comment above it records the number and the date.
