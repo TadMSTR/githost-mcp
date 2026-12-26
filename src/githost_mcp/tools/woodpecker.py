@@ -340,7 +340,9 @@ async def _scan_pipelines(
     history is an empty page, or a page shorter than one already served: never a page
     shorter than the size asked for, which the server can lower (it caps perPage at 50, so
     every page looked short and the scan stopped after one). A body that is not a list ends
-    the scan as incomplete: it was not read, so it proves nothing.
+    the scan as incomplete: it was not read, so it proves nothing. A pipeline deleted
+    mid-scan shifts every older row up one place, so one row can fall between two pages
+    unread: `scan_complete` true is not proof against concurrent deletions.
     """
     matches: list[dict] = []
     seen: set[Any] = set()
@@ -490,7 +492,8 @@ def register(mcp) -> None:
         scan reached the oldest matching pipeline and returned every match it read, false
         when it stopped first (at `limit` matches, or at the 250-row bound), so older
         matches may exist. An empty list with `scan_complete: false` does not mean no
-        pipeline ran.
+        pipeline ran. A pipeline deleted mid-scan can shift one older row past the scan
+        unseen, so `scan_complete: true` is not proof against concurrent deletions.
         """
         if not _REPO_RE.match(repo):
             return audit_rejection(

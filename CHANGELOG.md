@@ -20,7 +20,9 @@ security baseline, which changes CI and repository metadata only.
   It is false when the scan stopped first, at `limit` matches or at the 250-row bound, or at
   a page body that is not a list.
   An empty list with `scan_complete: false` does not mean no pipeline ran. A row that a
-  pipeline created mid-scan pushes onto the next page is returned once.
+  pipeline created mid-scan pushes onto the next page is returned once. A pipeline deleted
+  mid-scan pulls every older row up one place, so one row can fall between two pages
+  unread: `scan_complete: true` is not proof against concurrent deletions.
 
 ### Changed
 

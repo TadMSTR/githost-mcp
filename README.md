@@ -328,7 +328,9 @@ id comes back separately as `internal_id`, for reference only; no tool accepts i
   never sent. With `ref` or `commit`, up to 5 pages of 50 rows (Woodpecker's own
   maximum) are read until `limit` rows match, and the result adds `scanned` (rows read)
   and `scan_complete` (false when the scan stopped before the oldest row, or dropped
-  matches past `limit`, so older matches may exist). Combine `commit`
+  matches past `limit`, so older matches may exist). A pipeline deleted mid-scan can
+  shift one older row past the scan unseen, so `scan_complete: true` is not proof
+  against concurrent deletions. Combine `commit`
   with `branch`, `event` or `after` to narrow the scan on a busy repo.
 - `woodpecker_restart` re-runs a pipeline's original event at that pipeline's commit, so
   an event-specific failure reproduces. That includes tag, release, deployment and cron
