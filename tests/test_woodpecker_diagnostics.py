@@ -187,14 +187,14 @@ async def test_list_ref_filter_is_an_exact_match(tools):
     ]
     with respx.mock:
         _lookup()
-        route = respx.get(f"{REPO_URL}/pipelines").mock(return_value=httpx.Response(200, json=rows))
+        route = _paged([rows])
         result = await tools["woodpecker_list_pipelines"](
             "owner/repo", limit=5, ref="refs/pull/1/head"
         )
     assert [p["pipeline_id"] for p in result["pipelines"]] == [202, 204]
     params = route.calls.last.request.url.params
     assert params["ref"] == "refs/pull/1/head"  # still sent: it narrows the page
-    assert params["perPage"] == "100"
+    assert params["perPage"] == "50"
 
 
 @pytest.mark.asyncio
@@ -297,21 +297,67 @@ def _paged(pages):
     return respx.get(f"{REPO_URL}/pipelines").mock(side_effect=handler)
 
 
+def _history(rows, cap=50):
+    """Page `rows` the way Woodpecker v3.21.0 does (audit F-01).
+
+    session.Pagination replaces a perPage above maxPageSize (50) with 50, and GetPipelines
+    reads LIMIT perPage OFFSET perPage*(page-1). `cap` lets a test lower the maximum, as a
+    later server could.
+    """
+
+    def handler(request):
+        per = min(int(request.url.params["perPage"]), cap)
+        n = int(request.url.params["page"])
+        return httpx.Response(200, json=rows[per * (n - 1) : per * n])
+
+    return respx.get(f"{REPO_URL}/pipelines").mock(side_effect=handler)
+
+
 @pytest.mark.asyncio
 async def test_list_commit_finds_a_match_on_a_later_page_and_never_sends_commit(tools):
-    page2 = _rows(200, 100)
-    page2[37] = {**page2[37], "commit": SHA_A}
+    """Audit F-01's probe: the 71st newest of 120, behind a server that caps pages at 50."""
+    history = _rows(100, 120)
+    history[70] = {**history[70], "commit": SHA_A}
     with respx.mock:
         _lookup()
-        route = _paged([_rows(100, 100), page2, _rows(300, 5)])
+        route = _history(history)
         result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
-    assert [p["pipeline_id"] for p in result["pipelines"]] == [237]
-    assert result["scanned"] == 205
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [170]
+    assert result["scanned"] == 120
     assert result["scan_complete"] is True
     assert [c.request.url.params["page"] for c in route.calls] == ["1", "2", "3"]
     for call in route.calls:
         assert "commit" not in call.request.url.params
-        assert call.request.url.params["perPage"] == "100"
+        assert call.request.url.params["perPage"] == "50"
+
+
+@pytest.mark.asyncio
+async def test_list_scan_survives_a_server_that_lowers_the_page_size(tools):
+    """The end of history is never inferred from the size asked for, which the server sets."""
+    history = _rows(100, 60)
+    history[45] = {**history[45], "commit": SHA_A}
+    with respx.mock:
+        _lookup()
+        route = _history(history, cap=20)
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [145]
+    assert result["scanned"] == 60
+    assert result["scan_complete"] is True
+    assert route.call_count == 4  # three full pages of 20, then an empty one
+
+
+@pytest.mark.asyncio
+async def test_list_scan_of_a_history_shorter_than_one_page_is_complete(tools):
+    history = _rows(100, 30)
+    history[2] = {**history[2], "commit": SHA_A}
+    with respx.mock:
+        _lookup()
+        route = _history(history)
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [102]
+    assert result["scanned"] == 30
+    assert result["scan_complete"] is True
+    assert route.call_count == 2  # a first page of 30 could be the server's own cap
 
 
 @pytest.mark.asyncio
@@ -370,55 +416,83 @@ async def test_list_commit_and_ref_must_both_match(tools):
 async def test_list_scan_stops_at_limit_matches(tools):
     with respx.mock:
         _lookup()
-        route = _paged([_rows(100, 100, commit=SHA_A)] * 5)
+        route = _history(_rows(100, 200, commit=SHA_A))
         result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=3, commit=SHA_A)
     assert [p["pipeline_id"] for p in result["pipelines"]] == [100, 101, 102]
     assert route.call_count == 1
-    assert result["scanned"] == 100
+    assert result["scanned"] == 50
     # The page was full: older matches may exist, and the caller asked for at most 3.
     assert result["scan_complete"] is False
 
 
 @pytest.mark.asyncio
-async def test_list_scan_at_limit_on_a_short_page_is_complete(tools):
+async def test_list_scan_at_limit_on_a_short_last_page_is_complete(tools):
+    history = _rows(100, 60)
+    for i in (52, 55, 58):
+        history[i] = {**history[i], "commit": SHA_A}
     with respx.mock:
         _lookup()
-        _paged([_rows(100, 4, commit=SHA_A)])
-        result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=4, commit=SHA_A)
-    assert len(result["pipelines"]) == 4
+        _history(history)
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=3, commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [152, 155, 158]
     assert result["scan_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_scan_cut_at_limit_on_a_short_last_page_is_incomplete(tools):
+    """Audit F-02: matches dropped at `limit` are older matches the caller never saw."""
+    history = _rows(100, 60)
+    for i in (52, 55, 58, 59):
+        history[i] = {**history[i], "commit": SHA_A}
+    with respx.mock:
+        _lookup()
+        _history(history)
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=3, commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [152, 155, 158]
+    assert result["scan_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_list_scan_limit_one_with_two_pipelines_for_the_commit_is_incomplete(tools):
+    """Audit F-02's example: a push and a pull_request pipeline on one commit, limit=1."""
+    with respx.mock:
+        _lookup()
+        _history(_rows(100, 2, commit=SHA_A))
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=1, commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [100]
+    assert result["scan_complete"] is False
 
 
 @pytest.mark.asyncio
 async def test_list_scan_stops_at_a_short_page(tools):
     with respx.mock:
         _lookup()
-        route = _paged([_rows(100, 100), _rows(200, 12)])
+        route = _history(_rows(100, 62))
         result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
     assert result["pipelines"] == []
     assert route.call_count == 2
-    assert result["scanned"] == 112
+    assert result["scanned"] == 62
     assert result["scan_complete"] is True
 
 
 @pytest.mark.asyncio
 async def test_list_scan_stops_at_the_page_bound(tools):
-    pages = [_rows(100 * n, 100) for n in range(1, 8)]
-    pages[1][5] = {**pages[1][5], "commit": SHA_A}
+    history = _rows(100, 400)
+    history[55] = {**history[55], "commit": SHA_A}
     with respx.mock:
         _lookup()
-        route = _paged(pages)
+        route = _history(history)
         result = await tools["woodpecker_list_pipelines"]("owner/repo", limit=10, commit=SHA_A)
-    assert [p["pipeline_id"] for p in result["pipelines"]] == [205]
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [155]
     assert route.call_count == 5
-    assert result["scanned"] == 500
+    assert result["scanned"] == 250
     assert result["scan_complete"] is False
 
 
 @pytest.mark.asyncio
 async def test_list_scan_stops_at_a_non_list_body_as_incomplete(tools):
     """An unreadable page proves nothing about older rows: never report it as complete."""
-    page1 = _rows(100, 100)
+    page1 = _rows(100, 50)
     page1[3] = {**page1[3], "commit": SHA_A}
     with respx.mock:
         _lookup()
@@ -426,14 +500,14 @@ async def test_list_scan_stops_at_a_non_list_body_as_incomplete(tools):
         result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
     assert [p["pipeline_id"] for p in result["pipelines"]] == [103]
     assert route.call_count == 2
-    assert result["scanned"] == 100
+    assert result["scanned"] == 50
     assert result["scan_complete"] is False
 
 
 @pytest.mark.asyncio
 async def test_list_scan_drops_a_row_repeated_by_a_page_shift(tools):
     """A pipeline created mid-scan pushes page 1's last row onto page 2."""
-    page1 = _rows(100, 100)
+    page1 = _rows(100, 50)
     page1[-1] = {**page1[-1], "commit": SHA_A}
     page2 = [page1[-1], *_rows(300, 10)]
     page2[4] = {**page2[4], "commit": SHA_A}
@@ -441,15 +515,15 @@ async def test_list_scan_drops_a_row_repeated_by_a_page_shift(tools):
         _lookup()
         _paged([page1, page2])
         result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
-    assert [p["pipeline_id"] for p in result["pipelines"]] == [199, 303]
-    assert result["scanned"] == 111
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [149, 303]
+    assert result["scanned"] == 61
     assert result["scan_complete"] is True
 
 
 @pytest.mark.asyncio
 async def test_list_ref_alone_now_scans_past_page_one(tools):
     """The ref filter used to read one page, so a page of near-misses hid real matches."""
-    page1 = _rows(100, 100, ref="refs/pull/12/head")
+    page1 = _rows(100, 50, ref="refs/pull/12/head")
     page2 = _rows(200, 50, ref="refs/pull/1/head")
     with respx.mock:
         _lookup()
@@ -483,7 +557,7 @@ async def test_list_commit_is_in_the_audit_record(tools, tmp_path):
     rec = _audit_records(tmp_path)[-1]
     assert rec["tool"] == "woodpecker_list_pipelines"
     assert rec["params"]["commit"] == SHA_A[:12]
-    assert rec["params"]["perPage"] == 100
+    assert rec["params"]["perPage"] == 50
 
 
 # --- woodpecker_status --------------------------------------------------------------------

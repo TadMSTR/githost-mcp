@@ -325,9 +325,10 @@ id comes back separately as `internal_id`, for reference only; no tool accepts i
   where `ref` is an exact match: pass the full ref, e.g. `refs/pull/12/head`.
   `commit` (a full sha, or a prefix of 7+ lowercase hex characters) keeps only that
   commit's pipelines. Woodpecker has no commit filter, so it is applied client-side and
-  never sent. With `ref` or `commit`, up to 5 pages of 100 rows are read until `limit`
-  rows match, and the result adds `scanned` (rows read) and `scan_complete` (false when
-  the scan stopped before the oldest row, so older matches may exist). Combine `commit`
+  never sent. With `ref` or `commit`, up to 5 pages of 50 rows (Woodpecker's own
+  maximum) are read until `limit` rows match, and the result adds `scanned` (rows read)
+  and `scan_complete` (false when the scan stopped before the oldest row, or dropped
+  matches past `limit`, so older matches may exist). Combine `commit`
   with `branch`, `event` or `after` to narrow the scan on a busy repo.
 - `woodpecker_restart` re-runs a pipeline's original event at that pipeline's commit, so
   an event-specific failure reproduces. That includes tag, release, deployment and cron

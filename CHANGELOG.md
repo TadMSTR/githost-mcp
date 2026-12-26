@@ -16,18 +16,22 @@ security baseline, which changes CI and repository metadata only.
   parameters, so the value is never sent: rows are matched here.
 - **`scanned` and `scan_complete`** in the response when `commit` or `ref` is set.
   `scanned` is the number of rows read. `scan_complete` is true only when the scan read
-  through to the oldest pipeline the server filters allow. It is false when the scan stopped
-  first, at `limit` matches or at the 500-row bound, or at a page body that is not a list.
+  through to the oldest pipeline the server filters allow and returned every match it read.
+  It is false when the scan stopped first, at `limit` matches or at the 250-row bound, or at
+  a page body that is not a list.
   An empty list with `scan_complete: false` does not mean no pipeline ran. A row that a
   pipeline created mid-scan pushes onto the next page is returned once.
 
 ### Changed
 
-- **The exact-`ref` filter scans past the first page.** It used to read one page of 100,
-  so a page of near-misses (Woodpecker matches `ref` as a substring) could return fewer
-  rows than `limit` even when more matches existed. `ref` and `commit` now share a bounded
-  scan: pages of 100, stopping at `limit` matches, a short page, or 5 pages, which caps the
-  requests one call makes. With neither filter set, the tool still makes one request with
+- **The exact-`ref` filter scans past the first page.** It used to read one page, which
+  asked for 100 rows but got 50 (Woodpecker v3.21.0 caps a page at 50), so a page of
+  near-misses (Woodpecker matches `ref` as a substring) could return fewer rows than
+  `limit` even when more matches existed. `ref` and `commit` now share a bounded scan:
+  pages of 50, stopping at `limit` matches, at the end of the history (an empty page, or a
+  page shorter than one already served), or at 5 pages, which caps the requests one call
+  makes. The end is never inferred from the page size asked for, since the server can
+  lower it. With neither filter set, the tool still makes one request with
   `perPage=limit` and returns the same fields as before.
 
 ### Security

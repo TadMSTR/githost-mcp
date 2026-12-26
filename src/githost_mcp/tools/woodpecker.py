@@ -71,8 +71,10 @@ _COMMIT_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
 _FULL_SHA_LENGTHS = (40, 64)
 # The client-side filters (exact `ref`, `commit`) read pages of this size, and at most this
 # many of them. The bound caps the requests one tool call makes to Woodpecker at 5
-# (500 pipelines), however sparse the matches are.
-_SCAN_PAGE_SIZE = 100
+# (250 pipelines), however sparse the matches are. Woodpecker v3.21.0 serves at most 50 rows
+# a page (session.Pagination's maxPageSize) and silently lowers a larger perPage, so asking
+# for more only reads 50.
+_SCAN_PAGE_SIZE = 50
 _SCAN_MAX_PAGES = 5
 
 log = structlog.get_logger(__name__)
@@ -334,12 +336,16 @@ async def _scan_pipelines(
     """Read pages until `limit` rows match the client-side filters, or the history ends.
 
     Returns (matching rows, rows read, scan_complete). `scan_complete` is true only when
-    the last page read was a short list, i.e. there is no older row left to read. A body
-    that is not a list ends the scan as incomplete: it was not read, so it proves nothing.
+    there is no older row left to read, and every match read is returned. The end of the
+    history is an empty page, or a page shorter than one already served: never a page
+    shorter than the size asked for, which the server can lower (it caps perPage at 50, so
+    every page looked short and the scan stopped after one). A body that is not a list ends
+    the scan as incomplete: it was not read, so it proves nothing.
     """
     matches: list[dict] = []
     seen: set[Any] = set()
     scanned = 0
+    largest = 0
     for page in range(1, _SCAN_MAX_PAGES + 1):
         resp = await client.get(
             url, headers=headers, params={**params, "page": page, "perPage": _SCAN_PAGE_SIZE}
@@ -363,9 +369,12 @@ async def _scan_pipelines(
             if commit is not None and not _commit_matches(row["commit"], commit):
                 continue
             matches.append(row)
-        complete = len(data) < _SCAN_PAGE_SIZE
-        if complete or len(matches) >= limit:
-            return matches[:limit], scanned, complete
+        if not data or len(data) < largest:
+            # Matches cut off at `limit` may be older than the last one returned.
+            return matches[:limit], scanned, len(matches) <= limit
+        largest = max(largest, len(data))
+        if len(matches) >= limit:
+            return matches[:limit], scanned, False
     return matches, scanned, False
 
 
@@ -475,12 +484,13 @@ def register(mcp) -> None:
             before: Only pipelines created before this RFC3339 time.
             after: Only pipelines created after this RFC3339 time.
 
-        With `ref` or `commit`, pages of 100 rows are read until `limit` rows match, the
-        history ends, or 500 rows have been read. The result then also carries `scanned`
-        (rows read) and `scan_complete`: true when the scan reached the oldest matching
-        pipeline, false when it stopped first (at `limit` matches, or at the 500-row
-        bound), so older matches may exist. An empty list with `scan_complete: false` does
-        not mean no pipeline ran.
+        With `ref` or `commit`, pages of 50 rows (Woodpecker's own maximum) are read until
+        `limit` rows match, the history ends, or 5 pages (250 rows) have been read. The
+        result then also carries `scanned` (rows read) and `scan_complete`: true when the
+        scan reached the oldest matching pipeline and returned every match it read, false
+        when it stopped first (at `limit` matches, or at the 250-row bound), so older
+        matches may exist. An empty list with `scan_complete: false` does not mean no
+        pipeline ran.
         """
         if not _REPO_RE.match(repo):
             return audit_rejection(
