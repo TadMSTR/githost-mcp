@@ -416,16 +416,33 @@ async def test_list_scan_stops_at_the_page_bound(tools):
 
 
 @pytest.mark.asyncio
-async def test_list_scan_treats_a_non_list_body_as_the_end(tools):
+async def test_list_scan_stops_at_a_non_list_body_as_incomplete(tools):
+    """An unreadable page proves nothing about older rows: never report it as complete."""
+    page1 = _rows(100, 100)
+    page1[3] = {**page1[3], "commit": SHA_A}
     with respx.mock:
         _lookup()
-        route = respx.get(f"{REPO_URL}/pipelines").mock(
-            return_value=httpx.Response(200, json={"message": "x"})
-        )
+        route = _paged([page1, {"message": "x"}, _rows(300, 5)])
         result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
-    assert result["pipelines"] == []
-    assert route.call_count == 1
-    assert result["scanned"] == 0
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [103]
+    assert route.call_count == 2
+    assert result["scanned"] == 100
+    assert result["scan_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_list_scan_drops_a_row_repeated_by_a_page_shift(tools):
+    """A pipeline created mid-scan pushes page 1's last row onto page 2."""
+    page1 = _rows(100, 100)
+    page1[-1] = {**page1[-1], "commit": SHA_A}
+    page2 = [page1[-1], *_rows(300, 10)]
+    page2[4] = {**page2[4], "commit": SHA_A}
+    with respx.mock:
+        _lookup()
+        _paged([page1, page2])
+        result = await tools["woodpecker_list_pipelines"]("owner/repo", commit=SHA_A)
+    assert [p["pipeline_id"] for p in result["pipelines"]] == [199, 303]
+    assert result["scanned"] == 111
     assert result["scan_complete"] is True
 
 

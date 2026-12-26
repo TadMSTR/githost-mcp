@@ -334,9 +334,11 @@ async def _scan_pipelines(
     """Read pages until `limit` rows match the client-side filters, or the history ends.
 
     Returns (matching rows, rows read, scan_complete). `scan_complete` is true only when
-    the last page read was short, i.e. there is no older row left to read.
+    the last page read was a short list, i.e. there is no older row left to read. A body
+    that is not a list ends the scan as incomplete: it was not read, so it proves nothing.
     """
     matches: list[dict] = []
+    seen: set[Any] = set()
     scanned = 0
     for page in range(1, _SCAN_MAX_PAGES + 1):
         resp = await client.get(
@@ -344,16 +346,24 @@ async def _scan_pipelines(
         )
         _check_response(resp)
         data = resp.json()
-        rows = data if isinstance(data, list) else []
-        scanned += len(rows)
-        for raw in rows:
+        if not isinstance(data, list):
+            return matches[:limit], scanned, False
+        scanned += len(data)
+        for raw in data:
             row = _pipeline_row(raw)
+            # Pages are offsets into a newest-first list, so a pipeline created mid-scan
+            # shifts every row down by one and the next page repeats the last row read.
+            key = row["internal_id"]
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
             if ref is not None and row["ref"] != ref:
                 continue
             if commit is not None and not _commit_matches(row["commit"], commit):
                 continue
             matches.append(row)
-        complete = len(rows) < _SCAN_PAGE_SIZE
+        complete = len(data) < _SCAN_PAGE_SIZE
         if complete or len(matches) >= limit:
             return matches[:limit], scanned, complete
     return matches, scanned, False
