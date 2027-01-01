@@ -24,11 +24,12 @@ updates:
     schedule:
       interval: weekly
     # Explicit and sized to this repo: the distinct `uses:` paths across
-    # .github/workflows/, codeql-action's subpaths counted once (6, 2026-12-16:
+    # .github/workflows/, codeql-action's subpaths counted once (8, 2027-01-01:
     # checkout, setup-python, setup-uv, upload-artifact, codeql-action,
-    # scorecard-action). At the default cap of 5 Dependabot silently holds the next
+    # scorecard-action, and docs-lint.yml's markdownlint-cli2-action and
+    # lychee-action). At the default cap of 5 Dependabot silently holds the next
     # bump back (vikunja#932, #937). Re-count when a workflow adds an action.
-    open-pull-requests-limit: 6
+    open-pull-requests-limit: 8
     # codeql-action's init, analyze and upload-sarif must move to one SHA together or
     # CodeQL ends `neutral` (vikunja#930, #936). The group is repeated for security
     # updates because a group without `applies-to` covers version updates only.

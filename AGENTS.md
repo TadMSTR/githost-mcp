@@ -73,7 +73,7 @@ pyproject.toml
 | `AGENT_ID`                 | Injected into audit log records                             |
 | `AGENT_MANIFEST_PATH`      | Path to this agent's manifest YAML; used as an allowlist fallback when `ALLOWED_REPO_ROOTS` is unset (default: `~/.claude/manifests/{AGENT_ID}-agent.yml`) |
 | `LOG_LEVEL`                | Logging verbosity                                           |
-| `TRANSPORT`                | `stdio` (default) or `http` — see `server.py::main()` and README "Deploy" |
+| `TRANSPORT`                | `stdio` (default) or `http` — see `server.py::main()` and docs/deployment.md |
 | `HTTP_HOST`                | HTTP transport bind address; must be loopback unless `GITHOST_MCP_ALLOW_NONLOOPBACK=1` |
 | `HTTP_PORT`                | HTTP transport port (one per agent PM2 process)              |
 | `GITHOST_MCP_AUTH_TOKEN`   | Bearer token for HTTP transport; required whenever `TRANSPORT=http`, must be >= 16 chars |
