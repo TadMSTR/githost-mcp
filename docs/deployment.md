@@ -5,7 +5,14 @@
 githost-mcp is not published to PyPI. Install from a checkout of a release tag, from
 the committed `uv.lock`, so the dependency set is the one CI tested and audited.
 
+Save it as a script and run it with `bash`, from the checkout. Don't paste it into an
+interactive shell: `set -e` would close that shell at the first failed check.
+
 ```bash
+#!/bin/bash
+# install-githost-mcp.sh — every check stops the install when it fails
+set -euo pipefail
+
 VERSION=0.23.0
 VENV=/opt/venvs/githost-mcp
 
@@ -13,9 +20,13 @@ VENV=/opt/venvs/githost-mcp
 #    can be moved, and a dirty tree would be installed as it stands.
 git fetch --tags origin
 test -z "$(git status --porcelain)"
-# The peeled line (^{}) is listed last for an annotated tag; a lightweight tag has one line.
-test "$(git rev-parse HEAD)" = \
-  "$(git ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" | tail -n1 | cut -f1)"
+# ls-remote matches its patterns against the end of each refname, so pick the line whose
+# refname is exactly the tag: the peeled line (^{}) for an annotated tag, else the tag.
+TAG_SHA="$(git ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" |
+  awk -v peeled="refs/tags/v$VERSION^{}" -v tag="refs/tags/v$VERSION" \
+    '$2 == peeled { p = $1 } $2 == tag { t = $1 } END { print (p != "" ? p : t) }')"
+test -n "$TAG_SHA"   # no such tag on the remote
+test "$(git rev-parse HEAD)" = "$TAG_SHA"
 
 # 2. Build a fresh venv at the path the service runs from. Pin the interpreter: uv
 #    otherwise prefers a Python it manages itself, which `uv python` can later remove
@@ -24,8 +35,9 @@ test "$(git rev-parse HEAD)" = \
 UV_PROJECT_ENVIRONMENT=$VENV \
   uv sync --frozen --no-editable --extra observability --python /usr/bin/python3.13
 
-# 3. Confirm what was installed.
-"$VENV/bin/python3" -c "import importlib.metadata as m, githost_mcp.server; print(m.version('githost-mcp'))"
+# 3. Confirm what was installed is the version you asked for.
+test "$("$VENV/bin/python3" -c "import importlib.metadata as m, githost_mcp.server; print(m.version('githost-mcp'))")" = "$VERSION"
+echo "githost-mcp $VERSION installed in $VENV"
 ```
 
 Build a fresh venv rather than installing into an existing one. `pip install .` into an
@@ -42,11 +54,15 @@ result unless you watch it. Audit the deployed venv where it runs as well (for e
 ```bash
 #!/bin/bash
 # run-githost-mcp-dev.sh
+set -euo pipefail
 export AGENT_ID="dev"
 export ALLOWED_REPO_ROOTS="/home/user/repos/personal,/home/user/repos/work"
-export AUDIT_SIGNING_KEY="$(cat /run/secrets/githost_audit_key)"
-export GITHUB_TOKEN="$(cat /run/secrets/github_token)"
-export GITEA_TOKEN="$(cat /run/secrets/gitea_token)"
+# Assign first, export after: `export VAR="$(cmd)"` returns export's status, so a failed
+# read would start the service without the secret, even under set -e.
+AUDIT_SIGNING_KEY="$(cat /run/secrets/githost_audit_key)"
+GITHUB_TOKEN="$(cat /run/secrets/github_token)"
+GITEA_TOKEN="$(cat /run/secrets/gitea_token)"
+export AUDIT_SIGNING_KEY GITHUB_TOKEN GITEA_TOKEN
 export LOG_FILE="/var/log/githost-mcp/githost-mcp.log"
 export AUDIT_LOG_FILE="/var/log/githost-mcp/githost.jsonl"
 exec /opt/venvs/githost-mcp/bin/githost-mcp

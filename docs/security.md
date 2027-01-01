@@ -2,6 +2,7 @@
 
 ## Repo path allowlist
 
+Path-taking tools resolve separate read and write allowlists before touching the
 filesystem: `ALLOWED_REPO_ROOTS` env (break-glass, applies to both lists) →
 `/etc/forge/workspace-policy.yml` → the agent manifest → empty, fail closed. First
 match wins — the policy file, once it loads successfully, is authoritative for that

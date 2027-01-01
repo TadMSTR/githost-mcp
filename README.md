@@ -43,7 +43,9 @@ flowchart LR
   closed when nothing grants a path
 - Commit identity chosen from the repo's remotes, so agent identities stay off public and
   third-party history
-- Credentials kept out of audit entries, logs, tool results and error messages
+- githost-mcp's own tokens, and credentials of known shapes, scrubbed from audit entries,
+  logs, tool results and error messages (other secrets a CI job prints can pass through:
+  see [Security model](docs/security.md))
 - Bounded, credential-scrubbed CI log reading for Woodpecker, Gitea Actions and GitHub Actions
 - Every tool classified read or effect, with a HITL list and `githost-mcp --list-tools --json`
   for deploy-time grant checks
