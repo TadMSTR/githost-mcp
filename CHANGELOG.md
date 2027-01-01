@@ -12,6 +12,11 @@ Documentation, tests and CI only; nothing in the server changes.
   `security.md`, `audit.md` and an `index.md` that also carries the comparison with other
   git MCP servers. `docs/tools.md` adds a table per tool group with every tool's parameters
   and return shape, generated from the signatures and read from the return statements.
+- **docs: the install recipe's checks stop the install.** `docs/deployment.md` runs it as a
+  script under `set -euo pipefail`, picks the `ls-remote` line whose refname is exactly the
+  tag, and compares the installed version with `$VERSION`; the launcher assigns each secret
+  before exporting it. The README's credential-scrubbing line now matches `docs/security.md`,
+  and that page's first sentence, lost in the move, is back.
 - **The "no subprocess" claim is gone.** The README said local git ran "entirely through
   gitpython — no subprocess, no injection risk". GitPython runs the `git` binary, and the
   publish tools run `python -m build`, `twine` and `npm`. `docs/security.md` "How git and
