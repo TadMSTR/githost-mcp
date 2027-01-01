@@ -166,9 +166,14 @@ def test_auth_is_static_token_verifier_when_token_set(monkeypatch, tmp_path):
 # Added with git_branch_delete_remote (0.13.0), which found the README headline
 # already stale by two: it claimed 63 while 65 were registered, even though every
 # per-section count under it was correct. Three places record this one fact —
-# the README headline, its section headers, and the code — and only the headline
-# had drifted, silently, because nothing re-derived it.
+# the headline, its section headers, and the code — and only the headline
+# had drifted, silently, because nothing re-derived it. The tool reference moved
+# from the README to docs/tools.md (repo-docs-standard pilot), and these checks
+# moved with it, plus one the README could not support: every registered tool has
+# a row in the tables, and every row names a registered tool.
 # ---------------------------------------------------------------------------
+
+_TOOLS_DOC = pathlib.Path(__file__).resolve().parent.parent / "docs" / "tools.md"
 
 
 def _registered_tool_names() -> set[str]:
@@ -200,23 +205,56 @@ def _registered_tool_names() -> set[str]:
     return names
 
 
-def test_readme_headline_tool_count_matches_the_code():
-    readme = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text()
-    match = re.search(r"^## Tools \((\d+) total\)", readme, re.MULTILINE)
-    assert match, "README must carry a '## Tools (N total)' headline"
+def test_docs_headline_tool_count_matches_the_code():
+    doc = _TOOLS_DOC.read_text()
+    match = re.search(r"^# Tools \((\d+) total\)", doc, re.MULTILINE)
+    assert match, "docs/tools.md must carry a '# Tools (N total)' headline"
     assert int(match.group(1)) == len(_registered_tool_names()), (
-        f"README headline says {match.group(1)} tools, code registers "
+        f"docs/tools.md headline says {match.group(1)} tools, code registers "
         f"{len(_registered_tool_names())}"
     )
 
 
-def test_readme_section_counts_sum_to_the_headline():
-    """The headline drifted while the sections stayed right, so check both ends."""
+def test_readme_tool_count_matches_the_code():
+    """The README kept a one-line count when the reference moved; it can drift the same way."""
     readme = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text()
-    headline = int(re.search(r"^## Tools \((\d+) total\)", readme, re.MULTILINE).group(1))
-    tools_section = readme.split("## Tools (", 1)[1].split("\n## ", 1)[0]
-    sections = [int(n) for n in re.findall(r"^### .+ \((\d+)\)", tools_section, re.MULTILINE)]
-    assert sections, "expected per-capability '### Name (N)' headers under ## Tools"
+    match = re.search(r"^- (\d+) tools:", readme, re.MULTILINE)
+    assert match, "README must carry a '- N tools:' line"
+    assert int(match.group(1)) == len(_registered_tool_names()), (
+        f"README says {match.group(1)} tools, code registers {len(_registered_tool_names())}"
+    )
+
+
+def test_docs_section_counts_sum_to_the_headline():
+    """The headline drifted while the sections stayed right, so check both ends."""
+    doc = _TOOLS_DOC.read_text()
+    headline = int(re.search(r"^# Tools \((\d+) total\)", doc, re.MULTILINE).group(1))
+    sections = [int(n) for n in re.findall(r"^## .+ \((\d+)\)$", doc, re.MULTILINE)]
+    assert sections, "expected per-capability '## Name (N)' headers in docs/tools.md"
     assert sum(sections) == headline, (
         f"section counts {sections} sum to {sum(sections)}, headline says {headline}"
+    )
+
+
+def _tool_table_rows(doc: str) -> list[str]:
+    """Tool names from the per-group tables only (header '| Tool | What it does |')."""
+    names: list[str] = []
+    in_table = False
+    for line in doc.splitlines():
+        if line.startswith("| Tool | What it does |"):
+            in_table = True
+        elif not line.startswith("|"):
+            in_table = False
+        elif in_table and (m := re.match(r"^\| `(\w+)` \|", line)):
+            names.append(m.group(1))
+    return names
+
+
+def test_docs_tool_tables_name_exactly_the_registered_tools():
+    rows = _tool_table_rows(_TOOLS_DOC.read_text())
+    registered = _registered_tool_names()
+    assert len(rows) == len(set(rows)), "a tool has more than one row in docs/tools.md"
+    assert set(rows) == registered, (
+        f"docs/tools.md missing: {sorted(registered - set(rows))}; "
+        f"lists unregistered: {sorted(set(rows) - registered)}"
     )

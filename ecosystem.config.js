@@ -3,7 +3,7 @@
 // Replaces the per-turn-recycled stdio launchers (run-githost-mcp-<agent>.py)
 // with real PM2 services so OTel exporters survive across calls and
 // `pm2 restart githost-mcp-<agent>` applies a code change without bouncing
-// scoped-mcp. See README.md "Deploy" for the full stdio-vs-http cutover.
+// scoped-mcp. See docs/deployment.md "Running as PM2 services" for the cutover.
 //
 // Single source of truth is the AGENTS map below (AGENT_ID -> port) — add a
 // row here to onboard a new agent, no separate generator script needed since
@@ -135,8 +135,8 @@ function buildApp(agentId, ports) {
   env.OTEL_SERVICE_NAME = `githost-mcp-${agentId}`;
 
   // forge-deploy builds each release into /opt/venvs/githost-mcp/releases/<sha>, runs the
-  // grant gate on it, then moves `current` (README "Deploy"). PM2 keeps this path without
-  // following the symlink, so `pm2 restart` picks up the new release. cwd is the venv root:
+  // grant gate on it, then moves `current` (docs/deployment.md "Running as PM2 services").
+  // PM2 keeps this path without following the symlink, so `pm2 restart` picks up the new release. cwd is the venv root:
   // `-m` puts cwd first on sys.path, and PM2's default is wherever `pm2 start` ran.
   return {
     name: `githost-mcp-${agentId}`,

@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+Documentation, tests and CI only; nothing in the server changes.
+
+### Changed
+
+- **docs: README rewritten to the repo README standard.** The README is a landing page now
+  (what it is, one diagram, features, a four-command quickstart, required configuration),
+  and the reference moved into `docs/`: `tools.md`, `configuration.md`, `deployment.md`,
+  `security.md`, `audit.md` and an `index.md` that also carries the comparison with other
+  git MCP servers. `docs/tools.md` adds a table per tool group with every tool's parameters
+  and return shape, generated from the signatures and read from the return statements.
+- **docs: the install recipe's checks stop the install.** `docs/deployment.md` runs it as a
+  script under `set -euo pipefail`, picks the `ls-remote` line whose refname is exactly the
+  tag, and compares the installed version with `$VERSION`; the launcher assigns each secret
+  before exporting it. The README's credential-scrubbing line now matches `docs/security.md`,
+  and that page's first sentence, lost in the move, is back.
+- **The "no subprocess" claim is gone.** The README said local git ran "entirely through
+  gitpython — no subprocess, no injection risk". GitPython runs the `git` binary, and the
+  publish tools run `python -m build`, `twine` and `npm`. `docs/security.md` "How git and
+  other programs are run" now says what the code does: argument lists, no shell, timeouts,
+  and the input validation in front of git.
+- Forge-specific deployment detail left the public docs (the `forge-deploy` paragraph, a
+  reference to forge's proxy wiring, internal tracker numbers). The code's own defaults
+  (`/etc/forge/workspace-policy.yml`, `~/.claude/manifests/{AGENT_ID}-agent.yml`,
+  `~/repos/personal/_worktrees`, `{AGENT_ID}@forge`, `TadMSTR`) are still documented as
+  defaults, because they are.
+- The tool-count tests read `docs/tools.md`, and a new one checks that the tool tables name
+  exactly the registered tools. Adds a `docs-lint` workflow (markdownlint and an offline
+  lychee link check) and `.markdownlint-cli2.yaml`; Dependabot's `github-actions` limit rises
+  from 6 to 8 for the two actions it brings.
+
 ## [0.23.0] — 2026-12-26
 
 `woodpecker_list_pipelines` can filter by commit. The release also carries the repository
