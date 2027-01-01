@@ -223,7 +223,7 @@ which:
   deadline and killed after 30 s (`DIFF_TIMEOUT_S`, `tools/git_local.py`); `git_clone` is
   killed after 120 s (`CLONE_TIMEOUT_S`, `bootstrap.py`).
 - **Publishing runs build and upload tools.** `pypi_publish` runs `python -m build` and
-  `twine`, `npm_publish` runs `npm`, and `release` runs `twine upload`, each through
+  `twine`, `npm_publish` runs `npm`, and `release` runs `twine upload` and `npm publish`, each through
   `subprocess.run` with an argument list, a timeout of 30-120 s, and the allowlisted
   environment described under [Publish child environment](#credential-isolation)
   (`tools/registry.py`, `tools/release.py`). No call in the package passes `shell=True`.

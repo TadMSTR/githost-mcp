@@ -215,6 +215,16 @@ def test_docs_headline_tool_count_matches_the_code():
     )
 
 
+def test_readme_tool_count_matches_the_code():
+    """The README kept a one-line count when the reference moved; it can drift the same way."""
+    readme = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text()
+    match = re.search(r"^- (\d+) tools:", readme, re.MULTILINE)
+    assert match, "README must carry a '- N tools:' line"
+    assert int(match.group(1)) == len(_registered_tool_names()), (
+        f"README says {match.group(1)} tools, code registers {len(_registered_tool_names())}"
+    )
+
+
 def test_docs_section_counts_sum_to_the_headline():
     """The headline drifted while the sections stayed right, so check both ends."""
     doc = _TOOLS_DOC.read_text()
